@@ -8,20 +8,30 @@
  *
  *   - The thread loops doing a non-blocking accept() (50 ms sleep when
  *     nothing arrives).  For each accepted connection it does a TLS
- *     handshake (~200-500 ms on O3DS, <200 ms on N3DS), then dispatches
- *     the request:
+ *     handshake (~200-500 ms on O3DS, <200 ms on N3DS), then serves requests
+ *     until the client goes quiet:
  *       GET  /  or  /gps   →  serve the GPS capture HTML page
- *       POST /location      →  parse {"lat":...,"lon":...}, call gps_inject_fix()
- *     After the response the connection is closed.
+ *       POST /location      →  parse the JSON fix, call gps_offer_fix()
+ *       POST /page/hidden   →  the page was closed, hidden or the phone locked
+ *       POST /page/visible  →  the page came back
+ *     Connections stay open between fixes. The expensive part of TLS is the
+ *     RSA signature in the handshake, and paying that once a second would keep
+ *     a core busy and put a large, variable delay on every fix.
  *
- *   - gps_server_stop() signals the thread via a flag, closes the listen
- *     socket to unblock any pending accept(), then joins the thread.
+ *   - All socket reads have a timeout. The server handles one connection at a
+ *     time, and browsers open speculative connections they never use, so a
+ *     read with no timeout could hang the thread, and app exit with it.
+ *
+ *   - gps_server_stop() signals the thread via a flag, joins it, then closes
+ *     the listen socket.
  *
  * Thread safety:
- *   gps_inject_fix() in gps.c writes two doubles and a bool.  The worst
- *   case is the main thread reads a partially-written fix once; for a
- *   position display that is acceptable.  A LightLock is used for
- *   correctness.
+ *   gps_offer_fix() and gps_note_page() in gps.c take a LightLock around the
+ *   shared state.
+ *
+ * SOC:
+ *   network.c owns the SOC service. A second socInit fails and socExit is not
+ *   reference counted, so this file must call neither.
  */
 
 #include "gps_server.h"
@@ -40,8 +50,8 @@
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
+#include <sys/select.h>
 #include <unistd.h>
-#include <malloc.h>    /* memalign — required on devkitARM/newlib */
 #include <fcntl.h>
 #include <errno.h>
 #include <string.h>
@@ -64,27 +74,58 @@ static const char GPS_PAGE[] =
     "</style></head><body>"
     "<h2>3DS GPS Bridge</h2>"
     "<div class='box' id='s'>Requesting location permission...</div>"
-    "<div class='box'>Keep this page open in the foreground.<br>"
-    "Screen can lock but the browser tab must stay active.</div>"
+    "<div class='box'>Keep this page open with the screen on.<br>"
+    "Phone browsers stop location updates when the screen locks or the tab "
+    "is hidden. This page asks the phone to stay awake while it is visible.</div>"
+    "<div class='box'>For GPS during calls or with the phone locked, use the "
+    "GPS2IP app instead. The 3DS finds it by itself.</div>"
     "<script>\n"
-    "var n=0;\n"
-    "function send(p){\n"
-    "  var la=p.coords.latitude,lo=p.coords.longitude,ac=p.coords.accuracy;\n"
-    "  n++;\n"
+    "var n=0,busy=false,next=null,fails=0,wake=null,shown='visible';\n"
+    /* Only the newest fix is worth sending. One request at a time, so a slow
+     * 3DS never builds up a queue of old positions. */
+    "function post(){\n"
+    "  if(busy||!next)return;\n"
+    "  busy=true;var b=next;next=null;\n"
     "  fetch('/location',{method:'POST',\n"
-    "    headers:{'Content-Type':'application/json'},\n"
-    "    body:JSON.stringify({lat:la,lon:lo,acc:ac})}).catch(function(){});\n"
+    "    headers:{'Content-Type':'application/json'},body:b})\n"
+    "  .then(function(){fails=0;})\n"
+    "  .catch(function(){fails++;})\n"
+    "  .then(function(){busy=false;post();});\n"
+    "}\n"
+    "function send(p){\n"
+    "  var c=p.coords;n++;\n"
+    "  next=JSON.stringify({lat:c.latitude,lon:c.longitude,acc:c.accuracy,\n"
+    "    spd:c.speed,hdg:c.heading,alt:c.altitude});\n"
+    "  post();\n"
     "  document.getElementById('s').innerHTML=\n"
     "    '<span class=\\'ok\\'>Fix #'+n+'</span><br>'\n"
-    "    +la.toFixed(6)+', '+lo.toFixed(6)\n"
-    "    +'<br><small>\\xb1'+Math.round(ac)+'m accuracy</small>';\n"
+    "    +c.latitude.toFixed(6)+', '+c.longitude.toFixed(6)\n"
+    "    +'<br><small>\\xb1'+Math.round(c.accuracy)+'m accuracy'\n"
+    "    +(c.speed!=null?', '+(c.speed*3.6).toFixed(1)+' km/h':'')+'</small>'\n"
+    "    +(fails>2?'<br><span class=\\'err\\'>3DS not answering, retrying</span>':'');\n"
     "}\n"
     "function onerr(e){\n"
     "  document.getElementById('s').innerHTML=\n"
     "    '<span class=\\'err\\'>GPS error: '+e.message+'</span>';}\n"
+    "function lock(){\n"
+    "  if(navigator.wakeLock)navigator.wakeLock.request('screen')\n"
+    "    .then(function(l){wake=l;}).catch(function(){});\n"
+    "}\n"
+    /* Location stops the moment the page is hidden, so say so while there's
+     * still a chance. Otherwise all the 3DS sees is silence. */
+    "function tell(s){\n"
+    "  if(s===shown)return;\n"
+    "  shown=s;\n"
+    "  if(navigator.sendBeacon)navigator.sendBeacon('/page/'+s);\n"
+    "}\n"
+    "document.addEventListener('visibilitychange',function(){\n"
+    "  if(document.visibilityState==='visible'){lock();tell('visible');}\n"
+    "  else tell('hidden');});\n"
+    "window.addEventListener('pagehide',function(){tell('hidden');});\n"
+    "lock();\n"
     "if(navigator.geolocation){\n"
     "  navigator.geolocation.watchPosition(send,onerr,\n"
-    "    {enableHighAccuracy:true,maximumAge:2000,timeout:15000});\n"
+    "    {enableHighAccuracy:true,maximumAge:0,timeout:15000});\n"
     "}else{\n"
     "  document.getElementById('s').textContent='Geolocation not supported';}\n"
     "</script></body></html>\n";
@@ -95,8 +136,11 @@ static const char GPS_PAGE[] =
 
 #define SVR_STACK_SIZE  (128 * 1024)   /* 128 KB – generous for TLS ops      */
 #define SVR_THREAD_PRIO  0x35          /* lower priority than main UI (0x30) */
-#define SVR_SOC_BUF_SZ   0x100000     /* 1 MB SOC buffer (same as gps.c)    */
 #define HDR_BUF_SIZE     2048          /* max HTTP request header size       */
+#define MAX_BODY_SIZE    256           /* largest POST body we accept        */
+#define SVR_IDLE_TIMEOUT_MS 5000       /* drop a silent connection           */
+#define SVR_YIELD_AFTER_MS  1000       /* ...sooner if another client waits  */
+#define SVR_POLL_SLICE_US   200000     /* how often to check the stop flag   */
 
 static mbedtls_ssl_config       s_ssl_conf;
 static mbedtls_x509_crt         s_cert;
@@ -110,7 +154,6 @@ static volatile bool             s_thread_alive  = false;
 static volatile bool             s_stop_flag     = false;
 static char                      s_local_ip[32]  = {0};
 static int                       s_port          = 0;
-static u32                      *s_soc_buf       = NULL;
 static volatile unsigned int     s_fix_count     = 0;
 
 /* =========================================================================
@@ -129,16 +172,44 @@ static int my_net_send(void *ctx, const unsigned char *buf, size_t len)
     return ret;
 }
 
-static int my_net_recv(void *ctx, unsigned char *buf, size_t len)
+/*
+ * Waits for data on the client socket. Gives up after timeout_ms, when the
+ * server is stopping, or after SVR_YIELD_AFTER_MS of silence if another client
+ * is waiting to connect, since only one connection is served at a time.
+ */
+static int my_net_recv_timeout(void *ctx, unsigned char *buf, size_t len, uint32_t timeout_ms)
 {
     int fd = *(int *)ctx;
-    int ret = (int)recv(fd, buf, len, 0);
-    if (ret < 0) {
-        if (errno == EAGAIN || errno == EWOULDBLOCK)
-            return MBEDTLS_ERR_SSL_WANT_READ;
-        return -1;
+    u64 start = osGetTime();
+
+    for (;;) {
+        if (s_stop_flag) return MBEDTLS_ERR_SSL_TIMEOUT;
+
+        int listen_fd = s_listen_fd;
+        int max_fd = (listen_fd > fd) ? listen_fd : fd;
+        fd_set rfds;
+        FD_ZERO(&rfds);
+        FD_SET(fd, &rfds);
+        if (listen_fd >= 0) FD_SET(listen_fd, &rfds);
+
+        struct timeval tv = { 0, SVR_POLL_SLICE_US };
+        int ready = select(max_fd + 1, &rfds, NULL, NULL, &tv);
+        if (ready < 0) return -1;
+
+        if (ready > 0 && FD_ISSET(fd, &rfds)) {
+            int ret = (int)recv(fd, buf, len, 0);
+            if (ret < 0) {
+                if (errno == EAGAIN || errno == EWOULDBLOCK)
+                    return MBEDTLS_ERR_SSL_WANT_READ;
+                return -1;
+            }
+            return ret;
+        }
+
+        u64 elapsed = osGetTime() - start;
+        if (elapsed >= timeout_ms) return MBEDTLS_ERR_SSL_TIMEOUT;
+        if (ready > 0 && elapsed >= SVR_YIELD_AFTER_MS) return MBEDTLS_ERR_SSL_TIMEOUT;
     }
-    return ret;
 }
 
 /* =========================================================================
@@ -196,66 +267,55 @@ static bool read_exact(mbedtls_ssl_context *ssl, char *buf, int len)
     return true;
 }
 
-/*
- * Minimal JSON parser for {"lat":<float>,"lon":<float>,...}.
- * Does NOT require a full JSON library.
- */
-static bool parse_location_json(const char *body, double *lat, double *lon)
-{
-    if (!body || !lat || !lon) return false;
-
-    const char *p;
-    char *end;
-
-    /* lat */
-    p = strstr(body, "\"lat\"");
-    if (!p) return false;
-    p = strchr(p, ':');
-    if (!p) return false;
-    p++;
-    while (*p == ' ' || *p == '\t') p++;
-    *lat = strtod(p, &end);
-    if (end == p) return false;
-
-    /* lon */
-    p = strstr(body, "\"lon\"");
-    if (!p) return false;
-    p = strchr(p, ':');
-    if (!p) return false;
-    p++;
-    while (*p == ' ' || *p == '\t') p++;
-    *lon = strtod(p, &end);
-    if (end == p) return false;
-
-    /* sanity bounds */
-    if (*lat < -90.0  || *lat > 90.0)  return false;
-    if (*lon < -180.0 || *lon > 180.0) return false;
-
-    return true;
-}
-
 /* =========================================================================
  * Per-connection handler
  * ========================================================================= */
 
-static void handle_client(mbedtls_ssl_context *ssl)
+/* Responses are declared here so their lengths come from the compiler. Hand
+ * counted lengths in the original code were short, which cut every one of these
+ * off mid-header. */
+#define RESP_NO_CONTENT \
+    "HTTP/1.1 204 No Content\r\n" \
+    "Cache-Control: no-store\r\n" \
+    "Connection: keep-alive\r\n" \
+    "\r\n"
+#define RESP_BAD_REQUEST \
+    "HTTP/1.1 400 Bad Request\r\n" \
+    "Content-Length: 0\r\n" \
+    "Connection: close\r\n" \
+    "\r\n"
+#define RESP_NOT_FOUND \
+    "HTTP/1.1 404 Not Found\r\n" \
+    "Content-Length: 0\r\n" \
+    "Connection: keep-alive\r\n" \
+    "\r\n"
+#define RESP_OPTIONS \
+    "HTTP/1.1 204 No Content\r\n" \
+    "Access-Control-Allow-Origin: *\r\n" \
+    "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n" \
+    "Access-Control-Allow-Headers: Content-Type\r\n" \
+    "Connection: keep-alive\r\n" \
+    "\r\n"
+#define SEND_CONST(ssl, text) ssl_send_all((ssl), (text), (int)sizeof(text) - 1)
+
+/* Handles one request. Returns true if the connection can serve another. */
+static bool handle_client(mbedtls_ssl_context *ssl)
 {
     char hdr[HDR_BUF_SIZE];
-    if (read_headers(ssl, hdr, sizeof(hdr)) < 0) return;
+    if (read_headers(ssl, hdr, sizeof(hdr)) < 0) return false;
 
     /* --- Identify request ------------------------------------------------ */
-    bool is_get    = (strncmp(hdr, "GET ",  4) == 0);
-    bool is_post   = (strncmp(hdr, "POST ", 5) == 0);
-    bool is_opt    = (strncmp(hdr, "OPTI",  4) == 0);
-
-    bool want_page = is_get && (
-        strstr(hdr, "GET / ")    != NULL ||
-        strstr(hdr, "GET /gps ") != NULL ||
-        strstr(hdr, "GET /\r")   != NULL );
-    bool want_loc  = is_post && strstr(hdr, "POST /location") != NULL;
+    bool want_page = strncmp(hdr, "GET / ",    6) == 0 ||
+                     strncmp(hdr, "GET /gps ", 9) == 0;
+    bool want_loc  = strncmp(hdr, "POST /location", 14) == 0;
+    bool page_hide = strncmp(hdr, "POST /page/hidden", 17) == 0;
+    bool page_show = strncmp(hdr, "POST /page/visible", 18) == 0;
+    bool is_opt    = strncmp(hdr, "OPTIONS ",  8) == 0;
 
     /* --- Serve GPS capture page ----------------------------------------- */
     if (want_page) {
+        gps_note_page(GPS_PAGE_OPENED);
+
         int  page_len = (int)strlen(GPS_PAGE);
         char resp[256];
         int  resp_len = snprintf(resp, sizeof(resp),
@@ -263,62 +323,59 @@ static void handle_client(mbedtls_ssl_context *ssl)
             "Content-Type: text/html; charset=utf-8\r\n"
             "Content-Length: %d\r\n"
             "Cache-Control: no-cache, no-store\r\n"
-            "Connection: close\r\n"
+            "Connection: keep-alive\r\n"
             "\r\n",
             page_len);
-        ssl_send_all(ssl, resp, resp_len);
-        ssl_send_all(ssl, GPS_PAGE, page_len);
-        return;
+        return ssl_send_all(ssl, resp, resp_len) &&
+               ssl_send_all(ssl, GPS_PAGE, page_len);
     }
 
     /* --- Receive GPS fix ------------------------------------------------- */
     if (want_loc) {
-        /* Find Content-Length header */
-        const char *cl_hdr = strstr(hdr, "Content-Length:");
-        if (!cl_hdr) cl_hdr = strstr(hdr, "content-length:");
-        int body_len = 0;
-        if (cl_hdr) {
-            cl_hdr += 15; /* skip "Content-Length:" */
-            while (*cl_hdr == ' ') cl_hdr++;
-            body_len = atoi(cl_hdr);
+        int body_len = gps_http_content_length(hdr);
+
+        /* Without a usable length the stream can't be resynchronised. */
+        if (body_len <= 0 || body_len >= MAX_BODY_SIZE) {
+            SEND_CONST(ssl, RESP_BAD_REQUEST);
+            return false;
         }
 
-        if (body_len > 0 && body_len < 256) {
-            char body[257];
-            if (read_exact(ssl, body, body_len)) {
-                body[body_len] = '\0';
-                double lat = 0.0, lon = 0.0;
-                if (parse_location_json(body, &lat, &lon)) {
-                    gps_inject_fix(lat, lon);
-                    s_fix_count++;
-                }
-            }
-        }
+        char body[MAX_BODY_SIZE];
+        if (!read_exact(ssl, body, body_len)) return false;
+        body[body_len] = '\0';
 
-        ssl_send_all(ssl,
-            "HTTP/1.1 204 No Content\r\n"
-            "Connection: close\r\n"
-            "\r\n", 38);
-        return;
+        GpsFix fix;
+        if (gps_parse_location_json(body, &fix)) {
+            (void)gps_offer_fix(GPS_SRC_BROWSER, &fix);
+            s_fix_count++;
+        }
+        return SEND_CONST(ssl, RESP_NO_CONTENT);
+    }
+
+    /* --- Page shown or hidden -------------------------------------------- */
+    if (page_hide || page_show) {
+        gps_note_page(page_hide ? GPS_PAGE_HIDDEN : GPS_PAGE_VISIBLE);
+
+        /* A beacon has no body, but keep the stream in step if one turns up. */
+        int body_len = gps_http_content_length(hdr);
+        if (body_len >= MAX_BODY_SIZE) {
+            SEND_CONST(ssl, RESP_BAD_REQUEST);
+            return false;
+        }
+        if (body_len > 0) {
+            char body[MAX_BODY_SIZE];
+            if (!read_exact(ssl, body, body_len)) return false;
+        }
+        return SEND_CONST(ssl, RESP_NO_CONTENT);
     }
 
     /* --- CORS pre-flight (OPTIONS) --------------------------------------- */
     if (is_opt) {
-        ssl_send_all(ssl,
-            "HTTP/1.1 204 No Content\r\n"
-            "Access-Control-Allow-Origin: *\r\n"
-            "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
-            "Access-Control-Allow-Headers: Content-Type\r\n"
-            "Connection: close\r\n"
-            "\r\n", 130);
-        return;
+        return SEND_CONST(ssl, RESP_OPTIONS);
     }
 
     /* --- Anything else → 404 -------------------------------------------- */
-    ssl_send_all(ssl,
-        "HTTP/1.1 404 Not Found\r\n"
-        "Connection: close\r\n"
-        "\r\n", 40);
+    return SEND_CONST(ssl, RESP_NOT_FOUND);
 }
 
 /* =========================================================================
@@ -342,8 +399,7 @@ static void server_thread_func(void *arg)
                 svcSleepThread(50000000LL);
                 continue;
             }
-            /* Any other error (including EBADF when we close s_listen_fd
-             * in gps_server_stop) means we should exit. */
+            /* Any other error means the socket is finished. */
             break;
         }
 
@@ -363,7 +419,7 @@ static void server_thread_func(void *arg)
             close(client_fd);
             continue;
         }
-        mbedtls_ssl_set_bio(&ssl, &client_fd, my_net_send, my_net_recv, NULL);
+        mbedtls_ssl_set_bio(&ssl, &client_fd, my_net_send, NULL, my_net_recv_timeout);
 
         /*
          * mbedtls_ssl_handshake() may need to be retried if the underlying
@@ -386,8 +442,14 @@ static void server_thread_func(void *arg)
         } while (hs_result == MBEDTLS_ERR_SSL_WANT_READ ||
                  hs_result == MBEDTLS_ERR_SSL_WANT_WRITE);
 
+        if (hs_result != 0) {
+            log_write("[GPS-SVR] handshake failed: -0x%04X\n", (unsigned)-hs_result);
+        }
+
         if (hs_result == 0) {
-            handle_client(&ssl);
+            while (!s_stop_flag && handle_client(&ssl)) {
+                /* keep serving this connection */
+            }
         }
 
         mbedtls_ssl_close_notify(&ssl);
@@ -411,32 +473,14 @@ bool gps_server_start(int port)
         return true;
     }
 
+    /* The thread exits by itself if the listen socket fails, and that leaves it
+     * and the TLS state to be cleaned up. */
+    gps_server_stop();
+
     s_fix_count    = 0;
     s_port         = port;
     s_stop_flag    = false;
     s_local_ip[0]  = '\0';
-
-    /* ---- Initialise SOC service ---------------------------------------- */
-    if (!s_soc_buf) {
-        s_soc_buf = (u32 *)memalign(0x1000, SVR_SOC_BUF_SZ);
-        if (!s_soc_buf) {
-            log_write("[GPS-SVR] memalign for SOC buffer failed\n");
-            return false;
-        }
-
-        Result ret = socInit(s_soc_buf, SVR_SOC_BUF_SZ);
-        if (R_FAILED(ret)) {
-            /* Already initialised by network module — that's fine,
-               BSD sockets are usable; just free our duplicate buffer. */
-            log_write("[GPS-SVR] socInit returned 0x%08lX (already init by network — OK)\n", ret);
-            free(s_soc_buf);
-            s_soc_buf = NULL;
-        } else {
-            log_write("[GPS-SVR] socInit OK\n");
-        }
-    } else {
-        log_write("[GPS-SVR] SOC buffer already allocated, skipping socInit\n");
-    }
 
     /* ---- Determine local WiFi IP --------------------------------------- */
     u32 raw_ip = (u32)gethostid(); /* network-byte-order IP */
@@ -499,6 +543,7 @@ bool gps_server_start(int port)
     mbedtls_ssl_conf_rng(&s_ssl_conf, mbedtls_ctr_drbg_random, &s_ctr_drbg);
     mbedtls_ssl_conf_own_cert(&s_ssl_conf, &s_cert, &s_pkey);
     mbedtls_ssl_conf_authmode(&s_ssl_conf, MBEDTLS_SSL_VERIFY_NONE);
+    mbedtls_ssl_conf_read_timeout(&s_ssl_conf, SVR_IDLE_TIMEOUT_MS);
     /* Require at least TLS 1.2 */
     mbedtls_ssl_conf_min_version(&s_ssl_conf,
                                   MBEDTLS_SSL_MAJOR_VERSION_3,
@@ -572,31 +617,28 @@ fail_ssl:
     mbedtls_ctr_drbg_free(&s_ctr_drbg);
     mbedtls_entropy_free(&s_entropy);
     s_ssl_ready = false;
-    socExit();
-    free(s_soc_buf);
-    s_soc_buf = NULL;
     return false;
 }
 
 void gps_server_stop(void)
 {
-    if (!s_thread_alive) return;
+    if (!s_thread_alive && !s_thread) return;
 
-    /* Signal the thread to exit */
+    /* Signal the thread to exit. It checks at least every poll slice. */
     s_stop_flag = true;
-
-    /* Close the listen socket — this causes accept() to return an error,
-     * waking the thread immediately rather than waiting up to 50 ms. */
-    if (s_listen_fd >= 0) {
-        close(s_listen_fd);
-        s_listen_fd = -1;
-    }
 
     /* Wait for the thread to finish cleanly */
     if (s_thread) {
         threadJoin(s_thread, U64_MAX);
         threadFree(s_thread);
         s_thread = NULL;
+    }
+
+    /* Only now: the thread waits on this socket, and closing it underneath a
+     * running thread could hand it a descriptor reused by something else. */
+    if (s_listen_fd >= 0) {
+        close(s_listen_fd);
+        s_listen_fd = -1;
     }
 
     s_thread_alive = false;
@@ -609,12 +651,6 @@ void gps_server_stop(void)
         mbedtls_ctr_drbg_free(&s_ctr_drbg);
         mbedtls_entropy_free(&s_entropy);
         s_ssl_ready = false;
-    }
-
-    if (s_soc_buf) {
-        socExit();
-        free(s_soc_buf);
-        s_soc_buf = NULL;
     }
 
     s_local_ip[0] = '\0';

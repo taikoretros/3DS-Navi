@@ -4,7 +4,7 @@
 #include <3ds.h>
 
 // Simple PNG decoder for 3DS
-// Returns decoded RGBA pixel data, or NULL on failure
+// Returns decoded RGBA pixels in normal top-to-bottom row order, or NULL on failure
 unsigned char* decode_png(const unsigned char* png_data, int png_size, int* width, int* height);
 
 // Free decoded image data

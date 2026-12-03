@@ -7,7 +7,7 @@
 #include <3ds/synchronization.h>
 
 /*
- * Tilepack — single-file offline tile storage for 3DS Google Maps.
+ * Tilepack — single-file offline tile storage for 3DS Navi.
  *
  * Instead of 15,000+ individual tile files on the SD card (which take forever
  * to transfer due to FAT32 per-file overhead), tiles are packed into one binary

@@ -1,0 +1,16 @@
+At first, this project started with an idea I had: why not use unconventional devices as a GPS?
+I wanted to start with the Nintendo 3DS because I thought it would be pretty cool to have something like that.
+
+The project is based on a GitHub project called 3DS Maps by Oldhimaster1. Credit where credit is due, it's a nice project that lets you explore the globe using a 3DS. But it didn't quite match the vision I had. What if you could actually travel around places while the 3DS guided you?
+
+I was inspired by old Japanese car navigation systems from the 1990s and 2000s. I wanted to preserve some of their character as a keepsake, rather than recreate any one unit's software.
+
+What fascinated me was how advanced Japanese navigation systems were for their time. They could determine your location accurately, understand road layouts, and even display buildings in 3D.
+
+Hopefully, I can continue developing this project and make it as interesting as those older navigation systems felt before Google Maps became so common.
+
+I'd like to thank @zaku_mods for helping me upload videos and content.
+
+If you have questions, suggestions, or criticism, you can reach me on Instagram at @taiko_retros.
+
+This project was developed using Claude Code. It is vibe-coded, but the code has been reviewed and the application has been tested across multiple Nintendo 3DS revisions.

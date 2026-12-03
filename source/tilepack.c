@@ -66,6 +66,14 @@ bool tilepack_open(TilePack *pack, const char *path)
         return false;
     }
 
+    /* FIX: tile_count * entry size was computed in 32 bits, so a huge count from a
+     * damaged header wrapped and passed the checks below with a short index. */
+    if (tile_count > (UINT32_MAX - TILEPACK_HEADER_SIZE) / TILEPACK_ENTRY_SIZE) {
+        log_write("[TILEPACK] %s: tile count %u too large\n", path, (unsigned)tile_count);
+        fclose(fp);
+        return false;
+    }
+
     /* Sanity: index must fit between header and data_offset */
     uint32_t expected_data = TILEPACK_HEADER_SIZE + tile_count * TILEPACK_ENTRY_SIZE;
     if (data_offset < expected_data) {
@@ -83,7 +91,7 @@ bool tilepack_open(TilePack *pack, const char *path)
         return false;
     }
 
-    size_t index_bytes = tile_count * TILEPACK_ENTRY_SIZE;
+    size_t index_bytes = (size_t)tile_count * TILEPACK_ENTRY_SIZE;
     if (fread(index, 1, index_bytes, fp) != index_bytes) {
         log_write("[TILEPACK] %s: index read failed\n", path);
         free(index);

@@ -202,7 +202,7 @@ static uint16_t compute_format_bits(int mask)
     return bits;
 }
 
-/* Bit positions for format info copy 1 (around top-left finder) */
+/* Format info copy 1 (around top-left finder), most significant bit first */
 static const int F1R[] = {8,8,8,8,8,8,8,8, 7,5,4,3,2,1,0};
 static const int F1C[] = {0,1,2,3,4,5,7,8, 8,8,8,8,8,8,8};
 
@@ -212,12 +212,12 @@ static void write_format(int sz, int mask, uint8_t out[][S])
     for (int i = 0; i < 15; i++) {
         int v = (bits >> i) & 1;
         /* Copy 1 */
-        out[F1R[i]][F1C[i]] = v;
-        /* Copy 2: bits 0-6 → bottom-left column, bits 7-14 → top-right row */
-        if (i < 7)
-            out[sz - 1 - i][8] = v;
+        out[F1R[14 - i]][F1C[14 - i]] = v;
+        /* Copy 2: bits 0-7 → top-right row, bits 8-14 → bottom-left column */
+        if (i < 8)
+            out[8][sz - 1 - i] = v;
         else
-            out[8][sz - 15 + i] = v;
+            out[sz - 15 + i][8] = v;
     }
 }
 

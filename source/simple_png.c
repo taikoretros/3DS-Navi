@@ -70,7 +70,7 @@ unsigned char* decode_png(const unsigned char* png_data, int png_size, int* widt
     png_byte color_type = png_get_color_type(png_ptr, info_ptr);
     png_byte bit_depth = png_get_bit_depth(png_ptr, info_ptr);
 
-    // Transform PNG to RGBA (4 bytes per pixel), then tile for 3DS textures
+    // Transform PNG to RGBA (4 bytes per pixel)
     if (bit_depth == 16) {
         png_set_strip_16(png_ptr);
     }
@@ -126,45 +126,7 @@ unsigned char* decode_png(const unsigned char* png_data, int png_size, int* widt
     free(row_pointers);
     png_destroy_read_struct(&png_ptr, &info_ptr, NULL);
 
-    // Allocate buffer for tiled output
-    unsigned char* tiled = malloc(*width * *height * 4);
-    if (!tiled) {
-        free(pixels);
-        return NULL;
-    }
-
-    int w = *width;
-    int h = *height;
-
-    // 3DS texture tiling: 8x8 pixel tiles in Morton/Z-order
-    for (int y = 0; y < h; y++) {
-        for (int x = 0; x < w; x++) {
-            int src_idx = (y * w + x) * 4;
-
-            int tile_x = x >> 3;
-            int tile_y = y >> 3;
-            int in_tile_x = x & 7;
-            int in_tile_y = y & 7;
-
-            int morton =
-                ((in_tile_x & 1) << 0) | ((in_tile_y & 1) << 1) |
-                ((in_tile_x & 2) << 1) | ((in_tile_y & 2) << 2) |
-                ((in_tile_x & 4) << 2) | ((in_tile_y & 4) << 3);
-
-            int tiles_per_row = w >> 3;
-            int tile_offset = (tile_y * tiles_per_row + tile_x) * 64;
-            int dst_idx = (tile_offset + morton) * 4;
-
-            // GPU_RGBA8 textures are uploaded from CPU memory in A,B,G,R byte order on 3DS.
-            tiled[dst_idx + 0] = pixels[src_idx + 3];
-            tiled[dst_idx + 1] = pixels[src_idx + 2];
-            tiled[dst_idx + 2] = pixels[src_idx + 1];
-            tiled[dst_idx + 3] = pixels[src_idx + 0];
-        }
-    }
-
-    free(pixels);
-    return tiled;
+    return pixels;
 }
 
 void free_png_data(unsigned char* data) {

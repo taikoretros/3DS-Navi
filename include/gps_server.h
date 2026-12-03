@@ -10,8 +10,10 @@
  * POST /location.  No app, no PC, no Termux needed on the phone.
  *
  * The server runs on a background libctru thread so the render loop is never
- * blocked.  GPS fixes are written atomically to the shared GPS state
- * in gps.c via gps_inject_fix().
+ * blocked.  GPS fixes are written to the shared GPS state in gps.c via
+ * gps_offer_fix().  When the page is hidden it says so with a beacon, because
+ * phone browsers stop location updates at that moment and the 3DS would
+ * otherwise see only silence.
  *
  * Usage (called automatically through gps.c when GPS_SOURCE_HTTPS_SERVER):
  *   gps_server_start(8443)   — start listening (called by gps_init())

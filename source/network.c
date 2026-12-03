@@ -13,12 +13,21 @@
 
 #define WEB_MERCATOR_HALF_WORLD 20037508.342789244
 
+#define WIFI_POLL_INTERVAL_MS 1000
+#define WIFI_STARTUP_WAIT_SECONDS 3
+
 static bool network_initialized = false;
 static bool tile_cache_dirs_ready = false;
 static bool disk_cache_enabled = false;
 static bool proxy_enabled = false;
-static TileSource tile_source = TILE_SOURCE_SATELLITE;
+// Street tiles are the default: they decode faster and read better while driving.
+static TileSource tile_source = TILE_SOURCE_STREET;
 static char g_proxy_base_url[256] = PROXY_BASE_URL;
+
+/* Updated on the main thread only: ACU may not work from background threads, and
+ * asking the service every frame is a pointless IPC round trip. */
+static volatile bool g_wifi_up = false;
+static u64 g_wifi_checked_ms = 0;
 
 static u32 last_tile_download_ms = 0;
 static u32 last_tile_size_bytes = 0;
@@ -26,20 +35,20 @@ static bool last_tile_cache_hit = false;
 
 /* Offline tile packs — one per source type */
 static TilePack g_tilepack_street;
-static TilePack g_tilepack_sat;
 static bool g_tilepacks_loaded = false;
 
 /* =========================================================================
  * libcurl + mbedTLS HTTPS client
  *
  * libctru's httpc service uses the 3DS system SSL module which only supports
- * TLS 1.0 with old cipher suites. Modern HTTPS servers (OSM, Esri, …) reject
+ * TLS 1.0 with old cipher suites. Modern HTTPS servers (OSM and the rest) reject
  * that handshake with error 0xD8A0A03C. We use libcurl with the mbedTLS
  * backend (official devkitPro portlibs packages) for HTTPS URLs over BSD
  * sockets from the SOC service.
  * ========================================================================= */
 
-/* SOC buffer for BSD sockets (needed by libcurl) */
+/* SOC buffer for BSD sockets. This module owns the SOC service for the whole app:
+ * a second socInit fails, so gps.c and gps_server.c must not call it themselves. */
 static u32  *g_soc_buf    = NULL;
 static bool  g_curl_ready = false;
 
@@ -48,9 +57,15 @@ struct curl_buf {
     u32  size;
 };
 
+/* FIX: a response past this size aborts the transfer. The old callback grew without
+ * limit, so a runaway server could exhaust the 3DS heap. Routes can be large, so the
+ * cap is 1 MB, not the 256 KB a search alone would need. */
+#define NET_MAX_RESPONSE_BYTES (1024u * 1024u)
+
 static size_t curl_write_cb(void *ptr, size_t size, size_t nmemb, void *userdata) {
     size_t realsize = size * nmemb;
     struct curl_buf *buf = (struct curl_buf *)userdata;
+    if (realsize > NET_MAX_RESPONSE_BYTES - buf->size) return 0;
     u8 *tmp = (u8 *)realloc(buf->data, buf->size + realsize);
     if (!tmp) return 0;
     memcpy(tmp + buf->size, ptr, realsize);
@@ -62,12 +77,13 @@ static size_t curl_write_cb(void *ptr, size_t size, size_t nmemb, void *userdata
 static void net_curl_init(void) {
     if (g_curl_ready) return;
 
-    /* SOC service for BSD sockets — needed by libcurl */
+    /* SOC service for BSD sockets — needed by libcurl and the GPS code */
     if (!g_soc_buf) {
         g_soc_buf = (u32 *)memalign(0x1000, 0x80000); /* 512 KB */
         if (g_soc_buf) {
-            if (R_FAILED(socInit(g_soc_buf, 0x80000))) {
-                /* Already initialised by another module — that's fine */
+            Result soc_ret = socInit(g_soc_buf, 0x80000);
+            if (R_FAILED(soc_ret)) {
+                log_write("[NET] socInit failed: 0x%08lX\n", soc_ret);
                 free(g_soc_buf);
                 g_soc_buf = NULL;
             }
@@ -96,8 +112,8 @@ static void net_curl_cleanup(void) {
 }
 
 /* Forward declarations for static helpers used by download_tile_with_curl */
-static bool load_tile_from_disk(int tile_x, int tile_y, int zoom, u8** buffer, u32* size);
-static void save_tile_to_disk(int tile_x, int tile_y, int zoom, const u8* buffer, u32 size);
+static bool load_tile_from_disk(TileSource source, int tile_x, int tile_y, int zoom, u8** buffer, u32* size);
+static void save_tile_to_disk(TileSource source, int tile_x, int tile_y, int zoom, const u8* buffer, u32 size);
 
 /* Download any URL via libcurl — handles HTTPS, redirects, chunked, etc. */
 static bool download_url_curl(const char *url, u8 **buffer, u32 *size) {
@@ -117,7 +133,7 @@ static bool download_url_curl(const char *url, u8 **buffer, u32 *size) {
     curl_easy_setopt(curl, CURLOPT_URL, url);
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, curl_write_cb);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &buf);
-    curl_easy_setopt(curl, CURLOPT_USERAGENT, "3DS-Google-Maps/1.0 (Nintendo 3DS)");
+    curl_easy_setopt(curl, CURLOPT_USERAGENT, APP_USER_AGENT);
     curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
     curl_easy_setopt(curl, CURLOPT_MAXREDIRS, 5L);
     curl_easy_setopt(curl, CURLOPT_TIMEOUT, 15L);
@@ -125,6 +141,8 @@ static bool download_url_curl(const char *url, u8 **buffer, u32 *size) {
     curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 0L);
     curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 0L);
     curl_easy_setopt(curl, CURLOPT_BUFFERSIZE, 16384L);
+    /* Route JSON compresses well. An empty string means whatever curl supports. */
+    curl_easy_setopt(curl, CURLOPT_ACCEPT_ENCODING, "");
 
     log_write("[CURL] GET %s\n", url);
     CURLcode res = curl_easy_perform(curl);
@@ -174,7 +192,7 @@ void *network_alloc_tile_curl(void) {
     }
 
     /* Set options that do not change between tile requests */
-    curl_easy_setopt(curl, CURLOPT_USERAGENT,      "3DS-Google-Maps/1.0 (Nintendo 3DS)");
+    curl_easy_setopt(curl, CURLOPT_USERAGENT,      APP_USER_AGENT);
     curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION,  1L);
     curl_easy_setopt(curl, CURLOPT_MAXREDIRS,        5L);
     curl_easy_setopt(curl, CURLOPT_TIMEOUT,         15L);
@@ -199,22 +217,15 @@ void network_free_tile_curl(void *curl_handle) {
     }
 }
 
-bool download_tile_with_curl(int tile_x, int tile_y, int zoom, void *curl_handle,
+bool download_tile_with_curl(TileSource source, int tile_x, int tile_y, int zoom, void *curl_handle,
                              u8 **buffer, u32 *size) {
     if (!network_initialized) return false;
 
-    /* 1) SD card tile cache — instant, no network */
-    if (load_tile_from_disk(tile_x, tile_y, zoom, buffer, size)) {
-        last_tile_cache_hit  = true;
-        last_tile_download_ms = 0;
-        last_tile_size_bytes  = *size;
-        return true;
-    }
-
-    /* 1b) Offline tile pack — single binary file, binary search lookup */
+    /* 1) Offline tile pack first: the lookup is in RAM and one read is enough,
+     *    while the loose cache costs a directory walk even when it misses. */
     {
-        TilePack *pack = (tile_source == TILE_SOURCE_SATELLITE)
-                         ? &g_tilepack_sat : &g_tilepack_street;
+        (void)source;
+        TilePack *pack = &g_tilepack_street;
         size_t tp_size = 0;
         u8 *tp_buf = tilepack_read_tile(pack, zoom, tile_x, tile_y, &tp_size);
         if (tp_buf) {
@@ -227,16 +238,27 @@ bool download_tile_with_curl(int tile_x, int tile_y, int zoom, void *curl_handle
         }
     }
 
-    /* 2) Build the tile URL */
+    /* 2) SD card tile cache — no network */
+    if (load_tile_from_disk(source, tile_x, tile_y, zoom, buffer, size)) {
+        last_tile_cache_hit  = true;
+        last_tile_download_ms = 0;
+        last_tile_size_bytes  = *size;
+        return true;
+    }
+
+    /* Everything below needs WiFi. Without it the map runs on the offline data. */
+    if (!g_wifi_up) return false;
+
+    /* 3) Build the tile URL */
     char url[512];
-    build_osm_url(tile_x, tile_y, zoom, url, sizeof(url));
+    build_tile_url(source, tile_x, tile_y, zoom, url, sizeof(url));
 
     last_tile_cache_hit = false;
     u64 t0 = osGetTime();
     bool ok = false;
 
-    /* 3a) HTTPS — use the persistent handle to reuse the TLS connection */
-    if (strncmp(url, "https://", 8) == 0 && curl_handle) {
+    /* 4a) Use the persistent handle to reuse the connection */
+    if (curl_handle) {
         CURL *curl = (CURL *)curl_handle;
         struct curl_buf buf = { NULL, 0 };
 
@@ -244,13 +266,13 @@ bool download_tile_with_curl(int tile_x, int tile_y, int zoom, void *curl_handle
         curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, curl_write_cb);
         curl_easy_setopt(curl, CURLOPT_WRITEDATA,     &buf);
 
-        log_write("[CURL-P] GET %s\n", url);
+        log_trace("[CURL-P] GET %s\n", url);
         CURLcode res = curl_easy_perform(curl);
 
         if (res == CURLE_OK) {
             long http_code = 0;
             curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_code);
-            log_write("[CURL-P] status=%ld bytes=%lu\n", http_code, (unsigned long)buf.size);
+            log_trace("[CURL-P] status=%ld bytes=%lu\n", http_code, (unsigned long)buf.size);
             if (http_code == 200 && buf.data && buf.size > 0) {
                 *buffer = buf.data;
                 *size   = buf.size;
@@ -262,7 +284,7 @@ bool download_tile_with_curl(int tile_x, int tile_y, int zoom, void *curl_handle
         }
         if (buf.data) free(buf.data);
 
-    /* 3b) HTTP proxy — fall back to the per-request httpc path */
+    /* 4b) No persistent handle — fall back to the per-request path */
     } else {
         ok = download_url(url, buffer, size);
     }
@@ -272,7 +294,7 @@ bool download_tile_with_curl(int tile_x, int tile_y, int zoom, void *curl_handle
     last_tile_size_bytes  = ok ? *size : 0;
 
     if (ok) {
-        save_tile_to_disk(tile_x, tile_y, zoom, *buffer, *size);
+        save_tile_to_disk(source, tile_x, tile_y, zoom, *buffer, *size);
     }
     return ok;
 }
@@ -312,15 +334,12 @@ TileSource network_get_tile_source(void) {
 }
 
 void network_set_tile_source(TileSource source) {
-    if (source != TILE_SOURCE_SATELLITE) {
-        tile_source = TILE_SOURCE_STREET;
-        return;
-    }
-    tile_source = source;
+    (void)source;
+    tile_source = TILE_SOURCE_STREET;
 }
 
 const char* network_get_tile_source_name(void) {
-    return (tile_source == TILE_SOURCE_SATELLITE) ? "Satellite" : "Street";
+    return "Street";
 }
 
 bool network_tile_requests_use_proxy(void) {
@@ -397,18 +416,19 @@ static void ensure_dir(const char* path) {
     if (errno == EEXIST) return;
 }
 
-static void build_tile_cache_path(int tile_x, int tile_y, int zoom, char* out_path, size_t out_size) {
-    const char* source_dir = (tile_source == TILE_SOURCE_SATELLITE) ? "sat" : "street";
+static void build_tile_cache_path(TileSource source, int tile_x, int tile_y, int zoom, char* out_path, size_t out_size) {
+    (void)source;
+    const char* source_dir = "street";
     // sdmc:/3ds_google_maps/tiles/<source>/<z>/<x>/<y>.png
     snprintf(out_path, out_size, TILE_CACHE_ROOT "/%s/%d/%d/%d.png", source_dir, zoom, tile_x, tile_y);
 }
 
-static bool load_tile_from_disk(int tile_x, int tile_y, int zoom, u8** buffer, u32* size) {
+static bool load_tile_from_disk(TileSource source, int tile_x, int tile_y, int zoom, u8** buffer, u32* size) {
     if (!buffer || !size) return false;
     if (!disk_cache_enabled) return false;
 
     char path[256];
-    build_tile_cache_path(tile_x, tile_y, zoom, path, sizeof(path));
+    build_tile_cache_path(source, tile_x, tile_y, zoom, path, sizeof(path));
 
     FILE* f = fopen(path, "rb");
     if (!f) return false;
@@ -442,13 +462,13 @@ static bool load_tile_from_disk(int tile_x, int tile_y, int zoom, u8** buffer, u
     return true;
 }
 
-static void save_tile_to_disk(int tile_x, int tile_y, int zoom, const u8* buffer, u32 size) {
+static void save_tile_to_disk(TileSource source, int tile_x, int tile_y, int zoom, const u8* buffer, u32 size) {
     if (!buffer || size == 0) return;
     if (!disk_cache_enabled) return;
 
     // Skip disk work if the file already exists.
     char path[256];
-    build_tile_cache_path(tile_x, tile_y, zoom, path, sizeof(path));
+    build_tile_cache_path(source, tile_x, tile_y, zoom, path, sizeof(path));
     FILE* existing = fopen(path, "rb");
     if (existing) {
         fclose(existing);
@@ -466,8 +486,7 @@ static void save_tile_to_disk(int tile_x, int tile_y, int zoom, const u8* buffer
         }
 
         char source_dir[96];
-        snprintf(source_dir, sizeof(source_dir), TILE_CACHE_ROOT "/%s",
-                 (tile_source == TILE_SOURCE_SATELLITE) ? "sat" : "street");
+        snprintf(source_dir, sizeof(source_dir), TILE_CACHE_ROOT "/%s", "street");
         ensure_dir(source_dir);
 
         // Ensure directories exist: sdmc:/3ds_google_maps/tiles/<z>/<x>/
@@ -483,8 +502,9 @@ static void save_tile_to_disk(int tile_x, int tile_y, int zoom, const u8* buffer
         if (!f) return;
     }
 
-    // Use a larger stdio buffer to reduce SD write overhead.
-    static char file_buf[16 * 1024];
+    // Use a larger stdio buffer to reduce SD write overhead. This runs on both
+    // worker threads at once, so the buffer can't be static.
+    char file_buf[8 * 1024];
     setvbuf(f, file_buf, _IOFBF, sizeof(file_buf));
     fwrite(buffer, 1, (size_t)size, f);
     fclose(f);
@@ -493,35 +513,24 @@ static void save_tile_to_disk(int tile_x, int tile_y, int zoom, const u8* buffer
 bool network_init(void) {
     if (network_initialized) return true;
     
-    Result ret;
-    
     // Initialize AC (wireless) service
-    ret = acInit();
+    Result ret = acInit();
     if (R_FAILED(ret)) {
-        printf("Failed to initialize AC service: 0x%08lX\n", ret);
-        return false;
+        log_write("[NET] acInit failed: 0x%08lX\n", ret);
     }
-    
-    // Wait for internet connection
-    bool connected = false;
-    for (int i = 0; i < 10; i++) {
+
+    // Give WiFi a moment to come up, but don't insist on it: offline tile packs
+    // and the SD cache work without it, and it can connect later.
+    for (int i = 0; i < WIFI_STARTUP_WAIT_SECONDS && !g_wifi_up; i++) {
         u32 wifi_status = 0;
         ret = ACU_GetWifiStatus(&wifi_status);
         if (R_SUCCEEDED(ret) && wifi_status) {
-            connected = true;
+            g_wifi_up = true;
             break;
         }
         svcSleepThread(1000000000LL); // Sleep for 1 second
     }
-    
-    if (!connected) {
-        printf("No WiFi connection detected!\n");
-        printf("Please ensure WiFi is enabled and connected.\n");
-        acExit();
-        return false;
-    }
-    
-    printf("WiFi connected successfully!\n");
+    log_write("[NET] WiFi %s at startup\n", g_wifi_up ? "up" : "down");
 
     // Initialise libcurl + mbedTLS for HTTPS downloads.
     net_curl_init();
@@ -552,13 +561,11 @@ bool network_init(void) {
     }
 
     /* Load offline tile packs if present on the SD card.
-     * These are single binary files produced by tools/download_region.py
+     * These are single binary files filled by Download region (see include/tilepack.h)
      * and are MUCH faster to transfer than thousands of individual tiles. */
     if (!g_tilepacks_loaded) {
         memset(&g_tilepack_street, 0, sizeof(g_tilepack_street));
-        memset(&g_tilepack_sat,    0, sizeof(g_tilepack_sat));
         tilepack_open(&g_tilepack_street, TILE_CACHE_ROOT "/street.tilepack");
-        tilepack_open(&g_tilepack_sat,    TILE_CACHE_ROOT "/sat.tilepack");
         g_tilepacks_loaded = true;
     }
 
@@ -570,7 +577,6 @@ void network_cleanup(void) {
     if (!network_initialized) return;
 
     tilepack_close(&g_tilepack_street);
-    tilepack_close(&g_tilepack_sat);
     g_tilepacks_loaded = false;
 
     net_curl_cleanup();
@@ -583,11 +589,11 @@ bool download_url(const char* url, u8** buffer, u32* size) {
         return false;
     }
 
-    // Route HTTPS through libcurl + mbedTLS.
+    // Route everything through libcurl + mbedTLS when it is available.
     // libctru's httpc SSL sysmodule only supports TLS 1.0 with old cipher
     // suites that modern servers reject (error 0xD8A0A03C). libcurl with
-    // mbedTLS handles TLS 1.2 correctly.
-    if (strncmp(url, "https://", 8) == 0) {
+    // mbedTLS handles TLS 1.2 correctly, and has real timeouts for plain HTTP.
+    if (strncmp(url, "https://", 8) == 0 || g_curl_ready) {
         return download_url_curl(url, buffer, size);
     }
 
@@ -614,7 +620,7 @@ bool download_url(const char* url, u8** buffer, u32* size) {
         httpcSetSSLOpt(&context, SSLCOPT_DisableVerify);
 
         ret = httpcAddRequestHeaderField(&context, "User-Agent",
-                                        "3DS-Google-Maps/1.0 (Nintendo 3DS)");
+                                        APP_USER_AGENT);
         if (R_FAILED(ret)) { httpcCloseContext(&context); return false; }
 
         ret = httpcBeginRequest(&context);
@@ -715,57 +721,29 @@ bool download_url(const char* url, u8** buffer, u32* size) {
     return true;
 }
 
-bool download_tile(int tile_x, int tile_y, int zoom, u8** buffer, u32* size) {
-    if (!network_initialized) {
-        return false;
-    }
-
-    char url[512];
-    build_osm_url(tile_x, tile_y, zoom, url, sizeof(url));
-
-    // 1) Try SD card cache first
-    if (load_tile_from_disk(tile_x, tile_y, zoom, buffer, size)) {
-        last_tile_cache_hit = true;
-        last_tile_download_ms = 0;
-        last_tile_size_bytes = *size;
-        return true;
-    }
-
-    // 2) Download from network and populate cache
-    last_tile_cache_hit = false;
-    u64 t0 = osGetTime();
-    bool ok = download_url(url, buffer, size);
-    u64 t1 = osGetTime();
-    last_tile_download_ms = (u32)(t1 - t0);
-    last_tile_size_bytes = ok ? *size : 0;
-    if (ok) {
-        save_tile_to_disk(tile_x, tile_y, zoom, *buffer, *size);
-    }
-    return ok;
-}
-
+// Main thread only. Cached because this is called every frame.
 bool is_connected(void) {
     if (!network_initialized) return false;
-    
-    u32 wifi_status = 0;
-    Result ret = ACU_GetWifiStatus(&wifi_status);
-    return R_SUCCEEDED(ret) && wifi_status;
+
+    u64 now = osGetTime();
+    if (now - g_wifi_checked_ms >= WIFI_POLL_INTERVAL_MS) {
+        u32 wifi_status = 0;
+        Result ret = ACU_GetWifiStatus(&wifi_status);
+        g_wifi_up = R_SUCCEEDED(ret) && wifi_status;
+        g_wifi_checked_ms = now;
+    }
+    return g_wifi_up;
 }
 
-void build_osm_url(int tile_x, int tile_y, int zoom, char* url, size_t url_size) {
-    if (tile_source == TILE_SOURCE_SATELLITE) {
-        if (network_get_proxy_enabled()) {
-            snprintf(url, url_size,
-                     "%s/sat/%d/%d/%d.png",
-                     g_proxy_base_url, zoom, tile_x, tile_y);
-        } else {
-            // Use the Esri tile cache XYZ endpoint (CDN-served, simpler URL, different
-            // TLS profile than the export API). Esri's tile cache uses z/y/x ordering.
-            snprintf(url, url_size,
-                     "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/%d/%d/%d",
-                     zoom, tile_y, tile_x);
-        }
-    } else if (network_get_proxy_enabled()) {
+bool network_prefetch_allowed(void) {
+    /* OSM's tile policy forbids bulk and ahead-of-view downloads; only the user's own
+     * proxy may be prefetched from. */
+    return network_get_proxy_enabled();
+}
+
+void build_tile_url(TileSource source, int tile_x, int tile_y, int zoom, char* url, size_t url_size) {
+    (void)source;
+    if (network_get_proxy_enabled()) {
         snprintf(url, url_size,
                  "%s/%d/%d/%d.png",
                  g_proxy_base_url, zoom, tile_x, tile_y);
@@ -775,12 +753,4 @@ void build_osm_url(int tile_x, int tile_y, int zoom, char* url, size_t url_size)
                  TILE_BASE_URL "/%d/%d/%d.png",
                  zoom, tile_x, tile_y);
     }
-}
-
-void build_google_url(int tile_x, int tile_y, int zoom, char* url, size_t url_size) {
-    // Google Maps tile server URL format (requires API key for production use)
-    // Note: This is just an example format - actual Google Maps API requires authentication
-    snprintf(url, url_size, 
-             "https://mt1.google.com/vt/lyrs=m&x=%d&y=%d&z=%d",
-             tile_x, tile_y, zoom);
 }

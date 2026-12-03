@@ -1,0 +1,52 @@
+; Vertex shader for the bird's-eye map.
+;
+; The GPU does the perspective divide and perspective-correct texturing, so the
+; CPU only has to send tile corners. The haze amount goes out in the colour's
+; alpha, computed from eye depth: it's linear on the ground, so a large tile
+; quad fades correctly with nothing but its corners.
+
+; Uniforms
+.fvec projection[4]
+.fvec haze              ; x: scale per unit of depth, y: offset
+
+; Constants
+.constf numbers(0.0, 1.0, 0.00392156862745, 0.0)
+.alias  zeros numbers.xxxx
+.alias  ones  numbers.yyyy
+.alias  byte_to_unit numbers.zzzz
+
+; Outputs
+.out outpos position
+.out outtc0 texcoord0
+.out outclr color
+
+; Inputs
+.alias inpos v0
+.alias intex v1
+.alias inclr v2
+
+.proc main
+    mov r0.xyz, inpos
+    mov r0.w, ones
+
+    dp4 outpos.x, projection[0], r0
+    dp4 outpos.y, projection[1], r0
+    dp4 outpos.z, projection[2], r0
+    dp4 r1.x, projection[3], r0
+    mov outpos.w, r1.xxxx
+
+    mov outtc0, intex
+
+    ; Bytes arrive as 0 to 255.
+    mul r2, byte_to_unit, inclr
+
+    ; 1 near the car, 0 fully hazed. The sky pass sets scale 0 and offset 1.
+    mul r1.x, haze.xxxx, r1.xxxx
+    add r1.x, haze.yyyy, r1.xxxx
+    max r1.x, zeros, r1.xxxx
+    min r1.x, ones, r1.xxxx
+    mov r2.w, r1.xxxx
+
+    mov outclr, r2
+    end
+.end

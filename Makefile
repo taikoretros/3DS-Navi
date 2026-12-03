@@ -30,18 +30,27 @@ include $(DEVKITARM)/3ds_rules
 #     - icon.png
 #     - <libctru folder>/default_icon.png
 #---------------------------------------------------------------------------------
-TARGET		:=	3ds_google_maps
+TARGET		:=	3ds_navi
 BUILD		:=	build
-SOURCES		:=	source
-DATA		:=	data
+SOURCES		:=	source platform/3ds
+DATA		:=	data data/voice
 INCLUDES	:=	include
 GRAPHICS	:=	gfx
+ROMFS		:=	romfs
+# `make EMU_TEST=1` builds a separate scripted test app. See tests/emu/.
+ifneq ($(EMU_TEST),)
+TARGET		:=	3ds_navi_emutest
+BUILD		:=	build_emu
+SOURCES		+=	tests/emu
+INCLUDES	+=	tests/emu
+endif
 GFXBUILD	:=	$(BUILD)
-NO_SMDH		:=	1
+#NO_SMDH		:=	1
 
-APP_TITLE	:= 3DS Google Maps
-APP_DESCRIPTION := Interactive Google Maps for Nintendo 3DS
-APP_AUTHOR	:= Homebrew Developer
+APP_TITLE	:= 3DS Navi
+APP_VERSION	:= 1.0.0
+APP_DESCRIPTION := GPS navigation and speedometer
+APP_AUTHOR	:= taikoretros, from 3DS Maps by Oldhimaster1
 
 #---------------------------------------------------------------------------------
 # options for code generation
@@ -53,11 +62,28 @@ CFLAGS	:=	-g -Wall -O2 -mword-relocations \
 			$(ARCH)
 
 CFLAGS	+=	$(INCLUDE) -D__3DS__
+# Keep build-machine folder names out of the binary (assert messages use __FILE__).
+CFLAGS	+=	-ffile-prefix-map=$(TOPDIR)/=
+CFLAGS	+=	-DAPP_VERSION=\"$(APP_VERSION)\"
+
+ifneq ($(EMU_TEST),)
+CFLAGS	+=	-include emu_script.h
+endif
+ifneq ($(EMU_MAP3D),)
+CFLAGS	+=	-DEMU_SCRIPT_MAP3D
+endif
+ifneq ($(EMU_SEARCH),)
+CFLAGS	+=	-DEMU_SCRIPT_SEARCH
+endif
+# EMU_SEARCH=1 EMU_OFFLINE=1: geocoder points at an unreachable host (search fails).
+ifneq ($(EMU_OFFLINE),)
+CFLAGS	+=	-DEMU_SEARCH_OFFLINE
+endif
 
 CXXFLAGS	:= $(CFLAGS) -fno-rtti -fno-exceptions -std=gnu++11
 
-ASFLAGS	:=	-g $(ARCH)
-LDFLAGS	=	-specs=3dsx.specs -g $(ARCH) -Wl,-Map,$(notdir $*.map)
+ASFLAGS	:=	-g $(ARCH) -Wa,-I$(TOPDIR)/assets
+LDFLAGS	=	-specs=3dsx.specs -g $(ARCH) -Wl,-Map,$(notdir $*.map) -Wl,--wrap=poll
 
 LIBS	:= -lcurl -lmbedtls -lmbedx509 -lmbedcrypto -lpng -lz -lcitro2d -lcitro3d -lctru -lm
 
@@ -163,7 +189,7 @@ $(BUILD):
 #---------------------------------------------------------------------------------
 clean:
 	@echo clean ...
-	@rm -fr $(BUILD) $(TARGET).3dsx $(OUTPUT).smdh $(TARGET).elf
+	@rm -fr $(BUILD) $(TARGET).3dsx $(TARGET).smdh $(TARGET).elf
 
 
 #---------------------------------------------------------------------------------
@@ -190,6 +216,12 @@ $(OUTPUT).elf	:	$(OFILES)
 .PRECIOUS	:	%.t3x
 #---------------------------------------------------------------------------------
 %.t3x.o	%_t3x.h :	%.t3x
+#---------------------------------------------------------------------------------
+	@echo $(notdir $<)
+	@$(bin2o)
+
+#---------------------------------------------------------------------------------
+%.vpk.o	%_vpk.h :	%.vpk
 #---------------------------------------------------------------------------------
 	@echo $(notdir $<)
 	@$(bin2o)
@@ -225,6 +257,9 @@ endef
 #---------------------------------------------------------------------------------
 	@echo $(notdir $<)
 	@tex3ds -i $< -H $*.h -d $*.d -o $(TOPDIR)/$(GFXBUILD)/$*.t3x
+
+# The About text is embedded from assets/ABOUT.txt (source/about_text.s): rebuild when it changes.
+about_text.o: $(TOPDIR)/assets/ABOUT.txt
 
 -include $(DEPSDIR)/*.d
 
