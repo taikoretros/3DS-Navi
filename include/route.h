@@ -4,7 +4,7 @@
 /*
  * route.h  --  Route parsing and live route progress.
  *
- * Pure logic with no libctru dependency; see tests/host/test_route.c. nav.c
+ * Pure logic with no libctru dependency. nav.c
  * adds the background download and main.c draws the result.
  */
 

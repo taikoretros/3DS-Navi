@@ -3,8 +3,8 @@
 
 /*
  * Shared interface: Abu Dhabi geographic data for the 3D renderer and
- * navigation. Built on a PC by tools/geo/, read on the 3DS from one pack file.
- * No 3DS dependencies, so it's tested on a PC.
+ * navigation. Built on a PC from OpenStreetMap, read on the 3DS from one pack
+ * file. No 3DS dependencies.
  *
  * Unknown is unknown: every attribute that the source data doesn't give is
  * stored as its UNKNOWN value, never guessed.

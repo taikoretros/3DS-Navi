@@ -23,7 +23,7 @@ Then connect the 3DS to Wi-Fi.
 
 Put the 3DS and the phone on the same network (in a car, the phone's hotspot set to 2.4 GHz). Then either:
 
-- **Web page:** tap **Connect Phone**, scan the QR code and allow location. Accept the certificate warning once. Keep the page open.
+- **Web page:** tap **Connect Phone**, scan the QR code and allow location. Accept the certificate warning once (each 3DS makes its own certificate). Keep the page open. The link carries a pairing code, so other devices on the network can't send positions.
 - **Phone app:** run GPS2IP (iPhone) or gpsdRelay (Android) on port 11123. The 3DS finds it on its own, even with the phone locked.
 
 ## Controls
@@ -56,5 +56,7 @@ make
 MIT licence, see [LICENSE](LICENSE). Libraries and voices: [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md).
 
 Map data © OpenStreetMap contributors (ODbL). Routes by OSRM, search by Nominatim.
+
+Maps, search and speed camera downloads use HTTPS with certificate checks. Routes use plain HTTP, because the OSRM server only accepts TLS 1.3, which the 3DS's TLS library can't do, so a route's start and end are visible on the network.
 
 GPS speed is an estimate and road alerts can be wrong or missing. Follow the road signs and don't use the app while driving. Not connected to Nintendo or any car navigation maker.

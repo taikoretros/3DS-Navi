@@ -10,7 +10,7 @@
  * source that goes quiet hands over to whatever is still running.
  *
  * Everything here takes the time as an argument, so it can be tested on a PC
- * without waiting. See tests/host/test_gps_source.c.
+ * without waiting.
  */
 
 #include <stdbool.h>

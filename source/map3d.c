@@ -3,7 +3,7 @@
  *
  * Geometry comes from map3d_geom.c (tile frame, metres). This file moves each tile
  * into one shared frame, keeps the tiles in linear memory, and draws them with a
- * perspective camera that follows the car. The design is in docs/MAP3D.md.
+ * perspective camera that follows the car.
  *
  *  - Tiles are built on a worker thread from the pack, then uploaded on the main
  *    thread, one per frame, so no frame waits on file reads or geometry.

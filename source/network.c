@@ -10,6 +10,16 @@
 #include <errno.h>
 #include <malloc.h>
 #include <curl/curl.h>
+#include <time.h>
+#include "ca_roots.h"
+
+#define CA_ROOTS_PATH "sdmc:/3ds_google_maps/ca_roots.pem"
+/* 2025-12-01. A clock before this was never set (every certificate would look
+ * not yet valid), so certificates go unchecked rather than every download fail. */
+#define CLOCK_SANE_AFTER ((time_t)1764547200)
+
+static bool g_ca_ready = false;
+static void install_ca_roots(void);
 
 #define WEB_MERCATOR_HALF_WORLD 20037508.342789244
 
@@ -97,6 +107,57 @@ static void net_curl_init(void) {
     }
     g_curl_ready = true;
     log_write("[NET] curl init OK (%s)\n", curl_version());
+    install_ca_roots();
+}
+
+/* The trusted root certificates (include/ca_roots.h) go on the SD card for curl,
+ * rewritten whenever the copy there differs from the one in the app. */
+static void install_ca_roots(void) {
+    const size_t len = sizeof(CA_ROOTS_PEM) - 1;
+    bool same = false;
+    FILE *f = fopen(CA_ROOTS_PATH, "rb");
+    if (f) {
+        char *have = (char *)malloc(len + 1);
+        if (have) {
+            size_t n = fread(have, 1, len + 1, f);
+            same = n == len && memcmp(have, CA_ROOTS_PEM, len) == 0;
+            free(have);
+        }
+        fclose(f);
+    }
+    if (!same) {
+        mkdir("sdmc:/3ds_google_maps", 0777);
+        f = fopen(CA_ROOTS_PATH, "wb");
+        if (f) {
+            same = fwrite(CA_ROOTS_PEM, 1, len, f) == len;
+            fclose(f);
+        }
+    }
+    g_ca_ready = same;
+    log_write("[NET] trusted roots %s\n", same ? "ready" : "NOT written, HTTPS unchecked");
+}
+
+void network_curl_tls(void *curl_handle) {
+    CURL *curl = (CURL *)curl_handle;
+    /* A console whose clock was never set sees every certificate as not yet
+     * valid. Rather than lose maps and search, it goes unchecked, and says so. */
+    bool clock_ok = time(NULL) > CLOCK_SANE_AFTER;
+    if (g_ca_ready && clock_ok) {
+        curl_easy_setopt(curl, CURLOPT_CAINFO, CA_ROOTS_PATH);
+        /* A certificate folder built into curl (a Linux path) doesn't exist here. */
+        curl_easy_setopt(curl, CURLOPT_CAPATH, NULL);
+        curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 1L);
+        curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 2L);
+        return;
+    }
+    static bool warned;
+    if (!warned) {
+        warned = true;
+        log_write("[NET] certificates NOT checked: %s\n",
+                  clock_ok ? "no trusted roots on the SD card" : "the console's clock is wrong");
+    }
+    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 0L);
+    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 0L);
 }
 
 static void net_curl_cleanup(void) {
@@ -138,8 +199,7 @@ static bool download_url_curl(const char *url, u8 **buffer, u32 *size) {
     curl_easy_setopt(curl, CURLOPT_MAXREDIRS, 5L);
     curl_easy_setopt(curl, CURLOPT_TIMEOUT, 15L);
     curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 10L);
-    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 0L);
-    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 0L);
+    network_curl_tls(curl);
     curl_easy_setopt(curl, CURLOPT_BUFFERSIZE, 16384L);
     /* Route JSON compresses well. An empty string means whatever curl supports. */
     curl_easy_setopt(curl, CURLOPT_ACCEPT_ENCODING, "");
@@ -197,8 +257,7 @@ void *network_alloc_tile_curl(void) {
     curl_easy_setopt(curl, CURLOPT_MAXREDIRS,        5L);
     curl_easy_setopt(curl, CURLOPT_TIMEOUT,         15L);
     curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT,  10L);
-    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER,   0L);
-    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST,   0L);
+    network_curl_tls(curl);
     curl_easy_setopt(curl, CURLOPT_BUFFERSIZE,    16384L);
     /* Keep the TCP connection alive between requests */
     curl_easy_setopt(curl, CURLOPT_TCP_KEEPALIVE,    1L);

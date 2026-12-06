@@ -4,9 +4,8 @@
 /*
  * alerts.h  --  Road alerts: speed cameras, bumps and speed limits ahead.
  *
- * Pure logic with no libctru dependency; see tests/host/test_alerts.c. File
- * access for the data pack goes through AlertsIo or plain stdio, so the same
- * code runs on a PC. alerts_ui.c adds the drawing and the background download.
+ * Pure logic with no libctru dependency. File access for the data pack goes
+ * through AlertsIo or plain stdio, so the same code runs on a PC. alerts_ui.c adds the drawing and the background download.
  *
  * The data comes from OpenStreetMap, (c) OpenStreetMap contributors, ODbL. It is
  * incomplete and may be out of date, and it is only ever a reminder: road signs
@@ -25,8 +24,8 @@
 #define ALERTS_MARKS_PATH "sdmc:/3ds_google_maps/my_alerts.txt"
 
 /* -------------------------------------------------------------------------
- * Pack format, version 1. tools/build_alerts.py writes the same bytes. All
- * numbers are little endian.
+ * Pack format, version 1. The PC tool that builds data/alerts_pack.bin from
+ * OpenStreetMap writes the same bytes. All numbers are little endian.
  *
  *   header   ALERTS_HEADER_SIZE bytes
  *   index    cell_count entries of ALERTS_INDEX_ENTRY bytes, sorted by row, col

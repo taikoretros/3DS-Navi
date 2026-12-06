@@ -284,11 +284,11 @@ bool alerts_ui_mark_button_hit(float x, float y, int touch_x, int touch_y) {
 
 #define OVERPASS_CONFIG_FILE "sdmc:/3ds_google_maps/overpass.cfg"
 
-/* overpass-api.de refuses TLS 1.2, which is all mbedTLS 2.28 has, so it's plain
- * HTTP there. Tested with mbedTLS itself on 2026-11-01. These two mirrors do take
- * TLS 1.2. A position in a query to any of them says roughly where the car is. */
+/* All three take TLS 1.2, the newest mbedTLS 2.28 has, and their certificates
+ * chain to roots in ca_roots.h (checked with mbedTLS itself on 2026-12-06). A
+ * position in a query to any of them says roughly where the car is. */
 static const char *const g_default_endpoints[] = {
-    "http://overpass-api.de/api/interpreter",
+    "https://overpass-api.de/api/interpreter",
     "https://overpass.private.coffee/api/interpreter",
     "https://overpass.kumi.systems/api/interpreter",
 };
@@ -424,8 +424,7 @@ static bool fetch_from(const char *endpoint) {
         curl_easy_setopt(curl, CURLOPT_USERAGENT, APP_USER_AGENT_ALERTS);
         curl_easy_setopt(curl, CURLOPT_TIMEOUT, FETCH_TIMEOUT_S);
         curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 15L);
-        curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 0L);
-        curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 0L);
+        network_curl_tls(curl);
         curl_easy_setopt(curl, CURLOPT_BUFFERSIZE, 16384L);
         curl_easy_setopt(curl, CURLOPT_ACCEPT_ENCODING, "");
 

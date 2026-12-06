@@ -3,8 +3,8 @@
 
 /*
  * voice_phrases.h  --  Phrase ids shared by the text, the 3DS player and the clip
- * generator. The list lives in tools/voice/phrases.json, and tools/voice/generate.py
- * --check fails when this file or the strings in voice_text.c drift from it.
+ * generator. The generator checks that this file and the strings in voice_text.c
+ * match its own phrase list.
  *
  * A pack holds one clip per id, in this order, so never reorder or remove an id:
  * add new ones at the end and regenerate the packs.

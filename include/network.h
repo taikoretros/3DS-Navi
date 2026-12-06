@@ -48,6 +48,9 @@ bool network_prefetch_allowed(void);
 // TLS connection alive so only the first tile per thread pays handshake cost.
 void *network_alloc_tile_curl(void);
 void  network_free_tile_curl(void *curl_handle);
+/* Certificate checking for a curl handle: on, against the app's trusted roots,
+ * unless those couldn't be saved or the console's clock was never set. */
+void  network_curl_tls(void *curl_handle);
 // source is passed in rather than read from the current setting: the setting can
 // change while a request is in flight, and the tile must land in the right cache.
 bool  download_tile_with_curl(TileSource source, int tile_x, int tile_y, int zoom,

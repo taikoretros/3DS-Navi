@@ -5,7 +5,7 @@
  * app_settings.h  --  Choices that survive a restart.
  *
  * A small key=value text file, so a damaged or hand-edited file only loses the
- * lines it can't read. No libctru dependency: see tests/host/test_settings.c.
+ * lines it can't read. No libctru dependency.
  */
 
 #include <stdbool.h>

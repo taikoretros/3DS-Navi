@@ -39,6 +39,7 @@ static void rs_compute_ec(const uint8_t *data, int dlen, int eclen, uint8_t *ec)
     /* Build generator polynomial g[0..eclen-1] (coeff of x^0..x^(eclen-1)).
      * Leading x^eclen coefficient = 1 (implicit). */
     uint8_t g[32];
+    if (eclen <= 0 || eclen > (int)sizeof(g)) return;
     memset(g, 0, sizeof(g));
     g[0] = 1;
     for (int i = 0; i < eclen; i++) {
@@ -49,7 +50,7 @@ static void rs_compute_ec(const uint8_t *data, int dlen, int eclen, uint8_t *ec)
 
     /* Polynomial division: remainder of data·x^eclen ÷ g(x) */
     uint8_t r[32];
-    memset(r, 0, eclen);
+    memset(r, 0, sizeof(r));
     for (int i = 0; i < dlen; i++) {
         uint8_t fb = data[i] ^ r[eclen - 1];
         for (int j = eclen - 1; j >= 1; j--)
@@ -368,7 +369,7 @@ int qr_encode(const char *text, int len, uint8_t *modules, int *out_size)
     place_data(sz, bits, total_cw * 8);
 
     /* ---- Select best mask ---- */
-    int best_mask = 0, best_pen = 0x7FFFFFFF;
+    int best_pen = 0x7FFFFFFF;
     for (int m = 0; m < 8; m++) {
         memcpy(s_tmp, g, sizeof(s_tmp));
         for (int r = 0; r < sz; r++)
@@ -379,7 +380,6 @@ int qr_encode(const char *text, int len, uint8_t *modules, int *out_size)
         int pen = penalty_score(sz, s_tmp);
         if (pen < best_pen) {
             best_pen = pen;
-            best_mask = m;
             memcpy(s_best, s_tmp, sizeof(s_best));
         }
     }

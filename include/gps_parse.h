@@ -4,8 +4,7 @@
 /*
  * gps_parse.h  --  Pure GPS input parsing (no libctru dependency).
  *
- * Everything here is plain C so it can be unit-tested on a PC. See
- * tests/host/test_gps_parse.c.
+ * Everything here is plain C, so it can be unit-tested on a PC.
  */
 
 #include <stdbool.h>

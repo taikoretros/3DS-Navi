@@ -17,8 +17,7 @@
  *   PLAT_HAS_LOCAL_GPS 1 when the console has its own GPS receiver. No PSP
  *                     has one, so PSP fixes come from a phone over Wi-Fi.
  *
- * Implementations: platform/3ds/ and platform/psp/. The PC tests provide their
- * own in tests/host/stubs/stubs.c.
+ * Implementations: platform/3ds/ and platform/psp/.
  */
 
 #include <stdint.h>

@@ -1,7 +1,7 @@
 /*
- * Reader for the geographic pack written by tools/geo/build_geo.py.
- * Format: docs/GEO_DATA.md. Only the standard C library, so it builds for the
- * 3DS (devkitARM) and for the PC tests. Every offset and count from the file is
+ * Reader for the geographic pack (format in geo_tile.h), built on a PC from
+ * OpenStreetMap. Only the standard C library, so it builds for the 3DS
+ * (devkitARM) and for a PC. Every offset and count from the file is
  * checked before use, and a malformed pack is rejected, never partly read.
  */
 

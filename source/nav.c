@@ -15,6 +15,9 @@
 #include <stdlib.h>
 #include <string.h>
 
+/* Plain HTTP: the OSRM demo server (and the FOSSGIS one) only accept TLS 1.3,
+ * which mbedTLS 2.28 on the 3DS and PSP can't do (checked 2026-12-06). So the
+ * start and end of a route travel unencrypted. route.cfg can name another server. */
 #define ROUTE_DEFAULT_BASE "http://router.project-osrm.org"
 #define ROUTE_CONFIG_FILE  "sdmc:/3ds_google_maps/route.cfg"
 

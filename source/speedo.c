@@ -4,7 +4,7 @@
  * Speed comes from the receiver's reported velocity whenever it has one.
  * Doppler velocity is an order of magnitude less noisy than differencing
  * positions, so differencing is only the fallback for sources that send
- * coordinates alone. SPEEDOMETER.md has the reasoning and measured results.
+ * coordinates alone.
  */
 
 #include "speedo.h"

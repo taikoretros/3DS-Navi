@@ -37,7 +37,8 @@ DATA		:=	data data/voice
 INCLUDES	:=	include
 GRAPHICS	:=	gfx
 ROMFS		:=	romfs
-# `make EMU_TEST=1` builds a separate scripted test app. See tests/emu/.
+# `make EMU_TEST=1` builds a scripted test app from tests/emu/, which only the
+# development tree has. Release builds don't use it.
 ifneq ($(EMU_TEST),)
 TARGET		:=	3ds_navi_emutest
 BUILD		:=	build_emu
@@ -48,7 +49,7 @@ GFXBUILD	:=	$(BUILD)
 #NO_SMDH		:=	1
 
 APP_TITLE	:= 3DS Navi
-APP_VERSION	:= 1.0.0
+APP_VERSION	:= 1.0.1
 APP_DESCRIPTION := GPS navigation and speedometer
 APP_AUTHOR	:= taikoretros, from 3DS Maps by Oldhimaster1
 

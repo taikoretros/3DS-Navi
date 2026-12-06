@@ -2,9 +2,8 @@
  * voice.c  --  Spoken guidance from recorded phrase clips.
  *
  * Each language has one pack, sdmc:/3ds_google_maps/voice/<en|ja>.vpk, with one
- * PCM16 mono clip per phrase id (see docs/VOICE.md for the layout, and
- * tools/voice/generate.py for the tool that writes it). The reader and the
- * clip lookup below are pure C, so tests/host/test_voice.c checks them on a PC.
+ * PCM16 mono clip per phrase id (layout in voice_pack.h). The reader and the
+ * clip lookup below are pure C, so they can be tested on a PC.
  * The 3DS half, under __3DS__, plays clips on csnd channel 9. Beep uses channel 8.
  *
  * Playback runs on a thread of its own, as beep.c does: csndPlaySound ends in a

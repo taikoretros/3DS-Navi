@@ -4,8 +4,7 @@
 /*
  * speedo.h  --  GPS trip computer: filtered speed, heading and trip statistics.
  *
- * Pure logic with no libctru dependency; see SPEEDOMETER.md for the filter
- * design and tests/host/test_speedo.c for the simulated-drive test.
+ * Pure logic with no libctru dependency.
  *
  * GPS speed is an estimate. It is not a certified or safety-critical vehicle
  * speed measurement.

@@ -103,7 +103,7 @@ static bool zoom_strip_touched(int px, int py, int x, int y, int w, int h) {
 
 /* The app version, shown in About. The Makefile sets it. */
 #ifndef APP_VERSION
-#define APP_VERSION "1.0.0"
+#define APP_VERSION "1.0.1"
 #endif
 
 typedef struct {
@@ -238,22 +238,6 @@ static int g_qr_size = 0;
 static bool g_qr_valid = false;
 static bool g_pair_help = false;   /* pairing screen: instructions and URL shown */
 
-typedef struct {
-    bool active;
-    C2D_Image image;
-    int tex_w;
-    int tex_h;
-    int img_w;
-    int img_h;
-    double center_lat;
-    double center_lon;
-    float yaw_deg;
-    float pitch_deg;
-    u64 last_ms;
-} PanoState;
-
-static PanoState g_pano = {0};
-
 // Smooth camera state.
 static double g_target_lat = 0.0;
 static double g_target_lon = 0.0;
@@ -331,7 +315,6 @@ static void render_about_top(void);
 static void about_open(void);
 static void draw_status_top(void);
 static void open_favorites(void);
-static void open_cache_stats(void);
 
 // Results waiting for the user to choose one.
 static GeocodeResult g_pick_results[PICK_MAX];
@@ -343,7 +326,7 @@ static void route_search_query(const char* query);
 static void address_search_query(const char* query);
 #endif
 #ifdef EMU_SCRIPT_SEARCH
-bool emu_search_take(const char** query, bool* for_route);  // tests/emu/emu_script.c
+bool emu_search_take(const char** query, bool* for_route);  // test builds only
 #endif
 static int geocode_search(const char* query, double lat, double lon, GeocodeResult* results, int max_results);
 static int geocode_search_ui(const char* query);
@@ -375,9 +358,6 @@ static void render_pair_panel(void);
 static void update_pair_input(u32 kDown, const touchPosition* touch);
 static void follow_gps(void);
 static void format_distance(char* out, size_t out_size, float metres);
-static void open_panorama_at_center(void);
-static void render_panorama(void);
-static void update_panorama_input(void);
 static void jump_to_location(double lat, double lon);
 static bool favorites_load(void);
 static bool favorites_save(void);
@@ -491,70 +471,6 @@ static void end_bottom_console_ui(const char* status_message) {
     }
 }
 
-static void pano_free(void) {
-    if (g_pano.image.tex) {
-        C3D_TexDelete(g_pano.image.tex);
-        free(g_pano.image.tex);
-        g_pano.image.tex = NULL;
-    }
-    if (g_pano.image.subtex) {
-        free((void*)g_pano.image.subtex);
-        g_pano.image.subtex = NULL;
-    }
-    memset(&g_pano, 0, sizeof(g_pano));
-}
-
-static unsigned char* rgba_to_tiled_rgba8(const unsigned char* rgba, int w, int h, int* out_tex_w, int* out_tex_h) {
-    if (!rgba || w <= 0 || h <= 0) return NULL;
-
-    int tex_w = (w + 7) & ~7;
-    int tex_h = (h + 7) & ~7;
-    if (out_tex_w) *out_tex_w = tex_w;
-    if (out_tex_h) *out_tex_h = tex_h;
-
-    // Pad to multiples of 8 so our 8x8 Morton tiling works.
-    unsigned char* padded = (unsigned char*)calloc((size_t)tex_w * (size_t)tex_h * 4, 1);
-    if (!padded) return NULL;
-
-    for (int y = 0; y < h; y++) {
-        memcpy(padded + (size_t)y * (size_t)tex_w * 4, rgba + (size_t)y * (size_t)w * 4, (size_t)w * 4);
-    }
-
-    unsigned char* tiled = (unsigned char*)malloc((size_t)tex_w * (size_t)tex_h * 4);
-    if (!tiled) {
-        free(padded);
-        return NULL;
-    }
-
-    for (int y = 0; y < tex_h; y++) {
-        for (int x = 0; x < tex_w; x++) {
-            int src_idx = (y * tex_w + x) * 4;
-
-            int tile_x = x >> 3;
-            int tile_y = y >> 3;
-            int in_tile_x = x & 7;
-            int in_tile_y = y & 7;
-
-            int morton =
-                ((in_tile_x & 1) << 0) | ((in_tile_y & 1) << 1) |
-                ((in_tile_x & 2) << 1) | ((in_tile_y & 2) << 2) |
-                ((in_tile_x & 4) << 2) | ((in_tile_y & 4) << 3);
-
-            int tiles_per_row = tex_w >> 3;
-            int tile_offset = (tile_y * tiles_per_row + tile_x) * 64;
-            int dst_idx = (tile_offset + morton) * 4;
-
-            tiled[dst_idx + 0] = padded[src_idx + 3];
-            tiled[dst_idx + 1] = padded[src_idx + 2];
-            tiled[dst_idx + 2] = padded[src_idx + 1];
-            tiled[dst_idx + 3] = padded[src_idx + 0];
-        }
-    }
-
-    free(padded);
-    return tiled;
-}
-
 // FIX: download_url on a worker thread. The caller keeps calling aptMainLoop, so
 // HOME still responds while the request runs. On success the caller owns *buf.
 typedef struct {
@@ -595,121 +511,6 @@ static bool download_wait(const char* url, u8** buf, u32* size) {
     *size = job->size;
     job->buf = NULL;
     return true;
-}
-
-// FIX: download, JPEG decode and tiling are plain CPU and network work, so they
-// run on a worker thread. The GPU texture upload stays on the main thread.
-typedef struct {
-    char url[512];
-    volatile bool done;
-    bool ok;
-    unsigned char* tiled;  // owned by the job until pano_install takes it
-    int tex_w, tex_h, img_w, img_h;
-} PanoJob;
-
-static PanoJob g_pano_job;
-
-static void pano_worker(void* arg) {
-    PanoJob* job = (PanoJob*)arg;
-    u8* buf = NULL;
-    u32 size = 0;
-    if (download_url(job->url, &buf, &size) && buf && size >= 16) {
-        int w = 0, h = 0, comp = 0;
-        unsigned char* rgba = stbi_load_from_memory((const unsigned char*)buf, (int)size, &w, &h, &comp, 4);
-        free(buf);
-        buf = NULL;
-        if (rgba && w > 0 && h > 0) {
-            int tex_w = 0, tex_h = 0;
-            unsigned char* tiled = rgba_to_tiled_rgba8(rgba, w, h, &tex_w, &tex_h);
-            if (tiled) {
-                job->tiled = tiled;
-                job->tex_w = tex_w;
-                job->tex_h = tex_h;
-                job->img_w = w;
-                job->img_h = h;
-                job->ok = true;
-            }
-        }
-        if (rgba) stbi_image_free(rgba);
-    }
-    if (buf) free(buf);
-    job->done = true;
-}
-
-static bool pano_install(PanoJob* job, double lat, double lon) {
-    int w = job->img_w, h = job->img_h;
-    int tex_w = job->tex_w, tex_h = job->tex_h;
-    unsigned char* tiled = job->tiled;
-    job->tiled = NULL;
-
-    C3D_Tex* tex = (C3D_Tex*)malloc(sizeof(C3D_Tex));
-    if (!tex) {
-        free(tiled);
-        return false;
-    }
-
-    if (!C3D_TexInit(tex, tex_w, tex_h, GPU_RGBA8)) {
-        free(tex);
-        free(tiled);
-        return false;
-    }
-    C3D_TexUpload(tex, tiled);
-    free(tiled);
-
-    C3D_TexSetFilter(tex, GPU_LINEAR, GPU_LINEAR);
-    C3D_TexSetWrap(tex, GPU_CLAMP_TO_EDGE, GPU_CLAMP_TO_EDGE);
-
-    Tex3DS_SubTexture* st = (Tex3DS_SubTexture*)malloc(sizeof(Tex3DS_SubTexture));
-    if (!st) {
-        C3D_TexDelete(tex);
-        free(tex);
-        return false;
-    }
-
-    st->width = tex_w;
-    st->height = tex_h;
-    st->left = 0.0f;
-    st->top = 1.0f;
-    st->right = (float)w / (float)tex_w;
-    st->bottom = 1.0f - ((float)h / (float)tex_h);
-
-    pano_free();
-    g_pano.image.tex = tex;
-    g_pano.image.subtex = st;
-    g_pano.tex_w = tex_w;
-    g_pano.tex_h = tex_h;
-    g_pano.img_w = w;
-    g_pano.img_h = h;
-    g_pano.center_lat = lat;
-    g_pano.center_lon = lon;
-    g_pano.yaw_deg = 0.0f;
-    g_pano.pitch_deg = 0.0f;
-    g_pano.last_ms = osGetTime();
-    g_pano.active = true;
-    return true;
-}
-
-static bool pano_load_from_proxy(double lat, double lon) {
-    if (!is_connected()) return false;
-
-    PanoJob* job = &g_pano_job;  // FIX: worker, see pano_worker
-    memset(job, 0, sizeof(*job));
-    snprintf(job->url, sizeof(job->url), PROXY_BASE_URL "/pano?lat=%.6f&lon=%.6f", lat, lon);
-
-    Thread t = threadCreate(pano_worker, job, 128 * 1024, 0x38, -2, false);
-    if (!t) return false;
-    while (!job->done && aptMainLoop() && !g_should_exit) {
-        svcSleepThread(50000000LL);
-    }
-    threadJoin(t, U64_MAX);
-    threadFree(t);
-
-    if (!job->ok) {
-        if (job->tiled) free(job->tiled);
-        job->tiled = NULL;
-        return false;
-    }
-    return pano_install(job, lat, lon);
 }
 
 #ifdef EMU_SCRIPT_SEARCH
@@ -928,7 +729,7 @@ static void jump_to_location(double lat, double lon) {
 }
 
 // POWER: New 3DS clock speed (804 MHz, L2 cache) costs battery, so it is on only
-// while the 3D map or the panorama is on screen. update_cpu_speed() is called once
+// while the 3D map is on screen. update_cpu_speed() is called once
 // per frame and touches the clock only when the wanted state changes. Old 3DS
 // ignores it.
 static bool g_speedup_on = false;
@@ -1087,13 +888,6 @@ int main(int argc, char* argv[]) {
         gps_update();
         poll_gps_and_nav();
         update_cpu_speed(); // POWER: before the early-continue paths below
-
-        if (g_pano.active) {
-            update_panorama_input();
-            if (g_should_exit) break;
-            render_panorama();
-            continue;
-        }
 
         // If GPS tracking is on and we have a fix, update position. The predicted
         // position glides between fixes rather than jumping once a second.
@@ -1538,197 +1332,6 @@ static bool handle_touch_button_action(TouchAction action) {
         default:
             return false;
     }
-}
-
-static void open_panorama_at_center(void) {
-    if (!network_has_proxy()) {
-        set_status_message("Panorama needs proxy");
-        return;
-    }
-
-    begin_bottom_console_ui();
-    consoleClear();
-    printf("Loading panorama at map center...\n");
-    printf("Center: %.6f, %.6f\n\n", map_state.lat, map_state.lon);
-    printf("B = cancel   START = exit\n");
-
-    // Enable gyro (fails harmlessly on some hardware).
-    HIDUSER_EnableGyroscope();
-
-    if (!pano_load_from_proxy(map_state.lat, map_state.lon)) {
-        consoleClear();
-        printf("No pano found (or proxy error).\n\n");
-        printf("Tip: ensure proxy has MAPILLARY_ACCESS_TOKEN set.\n\n");
-        printf("Press B to return\n");
-        while (aptMainLoop() && !g_should_exit) {
-            hidScanInput();
-            u32 kd = hidKeysDown();
-            if (kd & KEY_START) {
-                g_should_exit = true;
-                end_bottom_console_ui(NULL);
-                return;
-            }
-            if (kd & KEY_B) {
-                end_bottom_console_ui("Panorama unavailable");
-                return;
-            }
-            svcSleepThread(60000000LL);
-        }
-        end_bottom_console_ui(NULL);
-        return;
-    }
-
-    end_bottom_console_ui("Panorama loaded");
-    set_status_message("Panorama loaded");
-}
-
-static void update_panorama_input(void) {
-    hidScanInput();
-    u32 kDown = hidKeysDown();
-    u32 kHeld = hidKeysHeld();
-
-    if (kDown || kHeld) {
-        g_last_interaction_ms = osGetTime();
-    }
-
-    if (kDown & KEY_START) {
-        g_should_exit = true;
-        return;
-    }
-    if (kDown & KEY_B) {
-        pano_free();
-        HIDUSER_DisableGyroscope();
-        set_status_message("Closed panorama");
-        return;
-    }
-
-    // Manual tweak (Circle Pad) for systems without gyro / comfort.
-    circlePosition cp;
-    hidCircleRead(&cp);
-    g_pano.yaw_deg += (float)cp.dx * 0.05f;
-    g_pano.pitch_deg -= (float)cp.dy * 0.05f;
-
-    // Gyro look-around: integrate angular rate.
-    u64 now = osGetTime();
-    float dt = (float)(now - g_pano.last_ms) / 1000.0f;
-    if (dt < 0.0f) dt = 0.0f;
-    if (dt > 0.2f) dt = 0.2f;
-    g_pano.last_ms = now;
-
-    angularRate gyro;
-    hidGyroRead(&gyro);
-    // Empirical scaling; adjust if needed.
-    const float sens = 0.0035f;
-    g_pano.yaw_deg += (float)gyro.z * dt * (1.0f / sens);
-    g_pano.pitch_deg += (float)gyro.x * dt * (1.0f / sens);
-
-    // Clamp pitch and wrap yaw.
-    if (g_pano.pitch_deg > 85.0f) g_pano.pitch_deg = 85.0f;
-    if (g_pano.pitch_deg < -85.0f) g_pano.pitch_deg = -85.0f;
-    while (g_pano.yaw_deg >= 360.0f) g_pano.yaw_deg -= 360.0f;
-    while (g_pano.yaw_deg < 0.0f) g_pano.yaw_deg += 360.0f;
-}
-
-static void render_panorama(void) {
-    if (!g_pano.active || !g_pano.image.tex || !g_pano.image.subtex) {
-        return;
-    }
-
-    // Choose an equirectangular view window.
-    const float hfov_deg = 90.0f;
-    const float vfov_deg = 60.0f;
-
-    float center_u = g_pano.yaw_deg / 360.0f;
-    float center_v = 0.5f - (g_pano.pitch_deg / 180.0f);
-    float half_u = (hfov_deg / 360.0f) * 0.5f;
-    float half_v = (vfov_deg / 180.0f) * 0.5f;
-
-    float u0 = center_u - half_u;
-    float u1 = center_u + half_u;
-    float v0 = center_v - half_v;
-    float v1 = center_v + half_v;
-
-    if (v0 < 0.0f) v0 = 0.0f;
-    if (v1 > 1.0f) v1 = 1.0f;
-
-    // Start rendering frame
-    C3D_FrameBegin(C3D_FRAME_SYNCDRAW);
-    C2D_TargetClear(top_screen, C2D_Color32f(0.0f, 0.0f, 0.0f, 1.0f));
-    C2D_SceneBegin(top_screen);
-
-    // We need to handle horizontal wrap manually.
-    Tex3DS_SubTexture* st = (Tex3DS_SubTexture*)g_pano.image.subtex;
-
-    // Convert v into the project's flipped texture convention.
-    float top = 1.0f - v0;
-    float bottom = 1.0f - v1;
-    if (top < bottom) {
-        float tmp = top;
-        top = bottom;
-        bottom = tmp;
-    }
-
-    if (u0 >= 0.0f && u1 <= 1.0f) {
-        st->left = u0;
-        st->right = u1;
-        st->top = top;
-        st->bottom = bottom;
-        C2D_DrawImageAt(g_pano.image, 0.0f, 0.0f, 0.0f, NULL,
-                        (float)SCREEN_WIDTH_TOP, (float)SCREEN_HEIGHT_TOP);
-    } else {
-        // Wrap: draw right segment then left segment.
-        float u0w = u0;
-        float u1w = u1;
-        while (u0w < 0.0f) { u0w += 1.0f; u1w += 1.0f; }
-        while (u0w > 1.0f) { u0w -= 1.0f; u1w -= 1.0f; }
-
-        // Segment A: [u0w, 1]
-        float a0 = u0w;
-        float a1 = 1.0f;
-        // Segment B: [0, u1w-1]
-        float b0 = 0.0f;
-        float b1 = u1w - 1.0f;
-        if (b1 < 0.0f) b1 = u1w;
-
-        float a_frac = (a1 - a0) / (u1 - u0);
-        if (a_frac < 0.0f) a_frac = 0.0f;
-        if (a_frac > 1.0f) a_frac = 1.0f;
-
-        float a_w = (float)SCREEN_WIDTH_TOP * a_frac;
-        float b_w = (float)SCREEN_WIDTH_TOP - a_w;
-
-        st->left = a0;
-        st->right = a1;
-        st->top = top;
-        st->bottom = bottom;
-        C2D_DrawImageAt(g_pano.image, 0.0f, 0.0f, 0.0f, NULL, a_w, (float)SCREEN_HEIGHT_TOP);
-
-        st->left = b0;
-        st->right = b1;
-        st->top = top;
-        st->bottom = bottom;
-        C2D_DrawImageAt(g_pano.image, a_w, 0.0f, 0.0f, NULL, b_w, (float)SCREEN_HEIGHT_TOP);
-    }
-
-    C2D_TargetClear(bottom_screen, C2D_Color32f(0.03f, 0.04f, 0.06f, 1.0f));
-    C2D_SceneBegin(bottom_screen);
-    C2D_TextBufClear(g_ui_text_buf);
-    draw_ui_text(12.0f, 12.0f, 0.62f, 0.62f, C2D_Color32f(0.96f, 0.97f, 0.99f, 1.0f), 0, "Panorama");
-
-    {
-        char line[96];
-        snprintf(line, sizeof(line), "Center %.5f, %.5f", g_pano.center_lat, g_pano.center_lon);
-        draw_ui_text(12.0f, 38.0f, 0.38f, 0.38f, C2D_Color32f(0.77f, 0.84f, 0.91f, 1.0f), 0, line);
-        snprintf(line, sizeof(line), "Yaw %3.0f  Pitch %3.0f", g_pano.yaw_deg, g_pano.pitch_deg);
-        draw_ui_text(12.0f, 60.0f, 0.46f, 0.46f, C2D_Color32f(0.92f, 0.94f, 0.97f, 1.0f), 0, line);
-    }
-
-    C2D_DrawRectSolid(12.0f, 96.0f, 0.2f, 296.0f, 56.0f, C2D_Color32f(0.16f, 0.22f, 0.30f, 1.0f));
-    C2D_DrawRectSolid(12.0f, 96.0f, 0.3f, 296.0f, 6.0f, C2D_Color32f(0.62f, 0.78f, 0.94f, 1.0f));
-    draw_ui_text(160.0f, 118.0f, 0.50f, 0.50f, C2D_Color32f(0.96f, 0.98f, 1.0f, 1.0f), C2D_AlignCenter, "B: Back");
-    draw_ui_text(160.0f, 180.0f, 0.38f, 0.38f, C2D_Color32f(0.73f, 0.82f, 0.92f, 1.0f), C2D_AlignCenter, "START: Exit");
-
-    C3D_FrameEnd(0);
 }
 
 void handle_touch_input(touchPosition* touch) {
@@ -2194,7 +1797,7 @@ static void apply_alerts_setting(void) {
 }
 
 // The Abu Dhabi data ships inside the app, so nothing needs copying by hand. A pack
-// already on the card, such as one built with tools/build_alerts.py, is left alone.
+// already on the card, such as one built for another area, is left alone.
 static void install_alerts_pack(void) {
     struct stat st;
     if (stat(ALERTS_PACK_PATH, &st) == 0) return;
@@ -3215,7 +2818,7 @@ static void render_about_top(void) {
     const u32 white = C2D_Color32f(0.96f, 0.98f, 1.0f, 1.0f);
     const u32 soft = C2D_Color32f(0.80f, 0.88f, 0.94f, 1.0f);
     const u32 teal = C2D_Color32f(0.30f, 0.85f, 1.0f, 1.0f);
-    char pg[16];
+    char pg[24];
 
     if (!g_about_laid) about_layout();
     draw_ui_text(10.0f, 6.0f, 0.52f, 0.52f, white, 0, "A B O U T");
@@ -3790,51 +3393,6 @@ static void render_route_overlay(double center_lat, double center_lon, int zoom,
         x0 = x1;
         y0 = y1;
     }
-}
-
-static void open_cache_stats(void) {
-    begin_bottom_console_ui();
-    while (aptMainLoop() && !g_should_exit) {
-        consoleClear();
-        printf("=== Cache stats ===\n\n");
-        printf("RAM tiles: %lu/%lu\n",
-               (unsigned long)map_tiles_get_cache_used(),
-               (unsigned long)map_tiles_get_cache_capacity());
-        printf("SD cache: %s\n", network_get_disk_cache_enabled() ? "ON" : "OFF");
-     printf("Prefetch: ring=%d throttle=%d\n", g_prefetch_ring, g_prefetch_every_n_frames);
-        printf("Night mode: %s\n", g_night_mode ? "ON" : "OFF");
-        printf("Last tile: %lu ms%s\n",
-               (unsigned long)network_get_last_tile_download_ms(),
-               network_get_last_tile_was_cache_hit() ? " (SD)" : "");
-        printf("Last tile size: %lu KB\n", (unsigned long)((network_get_last_tile_size_bytes() + 1023) / 1024));
-        printf("FPS: %lu\n", (unsigned long)g_fps);
-
-        printf("\nX: Clear SD tile cache\n");
-        printf("B or R: Back\n");
-        printf("START: Exit\n");
-
-        hidScanInput();
-        u32 kDown = hidKeysDown();
-        if (kDown & KEY_START) {
-            g_should_exit = true;
-            end_bottom_console_ui(NULL);
-            return;
-        }
-        if (kDown & KEY_X) {
-            consoleClear();
-            printf("Clearing SD tile cache...\n");
-            bool ok = network_clear_disk_tile_cache();
-            printf("%s\n", ok ? "Done." : "Failed.");
-            svcSleepThread(700000000LL);
-            continue;
-        }
-        if (kDown & (KEY_B | KEY_R)) {
-            end_bottom_console_ui("Closed cache stats");
-            return;
-        }
-        svcSleepThread(60000000LL); // ~60ms
-    }
-    end_bottom_console_ui(NULL);
 }
 
 /* -------- Offline region download ---------------------------------------- */

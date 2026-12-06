@@ -4,10 +4,10 @@
 /*
  * map3d_geom.h  --  Triangles for the 3D vector map, built from one GeoTile.
  *
- * Pure C with no 3DS dependency, so tests/host runs it on a PC.
+ * Pure C with no 3DS dependency, so it also runs on a PC.
  *
  * Frame: metres in the tile frame, x east, y north, z up, origin at the tile's
- * south west corner (docs/GEO_DATA.md). map3d.c moves tiles into the shared
+ * south west corner (see geo_tile.h). map3d.c moves tiles into the shared
  * frame with a per-draw offset.
  *
  * Winding: every triangle is listed so that (b - a) x (c - a) points out of the

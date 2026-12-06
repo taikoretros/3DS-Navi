@@ -6,7 +6,7 @@
  * drift apart. Pure: no 3DS dependencies, tested on a PC.
  *
  * Japanese puts the distance first ("300メートル先、左方向です。"). English puts it
- * last ("Turn left in 300 meters."). Phrase ids are listed in docs/JAPANESE_NAVI.md.
+ * last ("Turn left in 300 meters."). Phrase ids are in voice_phrases.h.
  */
 
 #include "voice.h"

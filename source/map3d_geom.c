@@ -1,7 +1,7 @@
 /*
  * map3d_geom.c  --  Triangles for the 3D vector map. Design notes and the
  * assumption values are in include/map3d_geom.h. Standard C only, so the same
- * code runs on the 3DS and in tests/host.
+ * code runs on the 3DS and on a PC.
  */
 
 #include "map3d_geom.h"

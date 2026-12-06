@@ -2,9 +2,10 @@
  * gps_server.c  —  HTTPS GPS bridge for Nintendo 3DS
  *
  * Architecture overview:
- *   - gps_server_start() creates an mbedTLS ssl_config with an embedded
- *     self-signed cert (from include/gps_server_cert.h), opens a TCP
- *     listen socket on port 8443, and spawns a single libctru thread.
+ *   - gps_server_start() creates an mbedTLS ssl_config with this console's
+ *     own self-signed certificate (made on first use, kept on the SD card),
+ *     opens a TCP listen socket on port 8443, and spawns a single thread.
+ *     Requests must carry the pairing code from the QR link (?k=...).
  *
  *   - The thread loops doing a non-blocking accept() (50 ms sleep when
  *     nothing arrives).  For each accepted connection it does a TLS
@@ -36,7 +37,6 @@
 
 #include "gps_server.h"
 #include "gps.h"
-#include "gps_server_cert.h"   /* embedded cert + key as C arrays */
 #include "logging.h"
 
 #include <mbedtls/ssl.h>
@@ -44,6 +44,9 @@
 #include <mbedtls/ctr_drbg.h>
 #include <mbedtls/x509_crt.h>
 #include <mbedtls/pk.h>
+#include <mbedtls/ecp.h>
+#include <mbedtls/bignum.h>
+#include <mbedtls/platform_util.h>
 #include <mbedtls/error.h>
 
 #include <3ds.h>
@@ -62,37 +65,50 @@
  * HTML page served to the phone browser
  * ========================================================================= */
 
+#ifdef __PSP__
+#define DEVICE_NAME "PSP"
+#else
+#define DEVICE_NAME "3DS"
+#endif
+
 static const char GPS_PAGE[] =
     "<!DOCTYPE html><html><head>"
     "<meta name='viewport' content='width=device-width,initial-scale=1'>"
-    "<title>3DS GPS</title>"
+    "<title>" DEVICE_NAME " GPS</title>"
     "<style>"
     "body{font-family:sans-serif;padding:20px;background:#1a1a2e;color:#eee;max-width:480px}"
     "h2{color:#7ec8e3;margin-top:0}"
     ".box{padding:12px;background:#16213e;border-radius:8px;margin:10px 0;font-size:.9em;line-height:1.6}"
     ".ok{color:#6fcf97}.err{color:#eb5757}"
     "</style></head><body>"
-    "<h2>3DS GPS Bridge</h2>"
+    "<h2>" DEVICE_NAME " GPS Bridge</h2>"
     "<div class='box' id='s'>Requesting location permission...</div>"
     "<div class='box'>Keep this page open with the screen on.<br>"
     "Phone browsers stop location updates when the screen locks or the tab "
     "is hidden. This page asks the phone to stay awake while it is visible.</div>"
     "<div class='box'>For GPS during calls or with the phone locked, use the "
-    "GPS2IP app instead. The 3DS finds it by itself.</div>"
+    "GPS2IP app instead. The " DEVICE_NAME " finds it by itself.</div>"
     "<script>\n"
-    "var n=0,busy=false,next=null,fails=0,wake=null,shown='visible';\n"
+    "var n=0,busy=false,next=null,fails=0,wake=null,shown='visible',bad=false;\n"
+    /* The pairing code from the QR link goes with every request. The server
+     * turns away positions without it. */
+    "var m=location.search.match(/[?&]k=([a-z0-9]+)/),q=m?'?k='+m[1]:'';\n"
     /* Only the newest fix is worth sending. One request at a time, so a slow
      * 3DS never builds up a queue of old positions. */
     "function post(){\n"
-    "  if(busy||!next)return;\n"
+    "  if(busy||!next||bad)return;\n"
     "  busy=true;var b=next;next=null;\n"
-    "  fetch('/location',{method:'POST',\n"
+    "  fetch('/location'+q,{method:'POST',\n"
     "    headers:{'Content-Type':'application/json'},body:b})\n"
-    "  .then(function(){fails=0;})\n"
+    "  .then(function(r){fails=0;if(r.status==403)wrong();})\n"
     "  .catch(function(){fails++;})\n"
     "  .then(function(){busy=false;post();});\n"
     "}\n"
+    "function wrong(){\n"
+    "  bad=true;document.getElementById('s').innerHTML=\n"
+    "    '<span class=\\'err\\'>This link is out of date. Scan the QR code on the " DEVICE_NAME " again.</span>';}\n"
     "function send(p){\n"
+    "  if(bad)return;\n"
     "  var c=p.coords;n++;\n"
     "  next=JSON.stringify({lat:c.latitude,lon:c.longitude,acc:c.accuracy,\n"
     "    spd:c.speed,hdg:c.heading,alt:c.altitude});\n"
@@ -102,7 +118,7 @@ static const char GPS_PAGE[] =
     "    +c.latitude.toFixed(6)+', '+c.longitude.toFixed(6)\n"
     "    +'<br><small>\\xb1'+Math.round(c.accuracy)+'m accuracy'\n"
     "    +(c.speed!=null?', '+(c.speed*3.6).toFixed(1)+' km/h':'')+'</small>'\n"
-    "    +(fails>2?'<br><span class=\\'err\\'>3DS not answering, retrying</span>':'');\n"
+    "    +(fails>2?'<br><span class=\\'err\\'>" DEVICE_NAME " not answering, retrying</span>':'');\n"
     "}\n"
     "function onerr(e){\n"
     "  document.getElementById('s').innerHTML=\n"
@@ -116,7 +132,7 @@ static const char GPS_PAGE[] =
     "function tell(s){\n"
     "  if(s===shown)return;\n"
     "  shown=s;\n"
-    "  if(navigator.sendBeacon)navigator.sendBeacon('/page/'+s);\n"
+    "  if(navigator.sendBeacon)navigator.sendBeacon('/page/'+s+q);\n"
     "}\n"
     "document.addEventListener('visibilitychange',function(){\n"
     "  if(document.visibilityState==='visible'){lock();tell('visible');}\n"
@@ -141,6 +157,7 @@ static const char GPS_PAGE[] =
 #define SVR_IDLE_TIMEOUT_MS 5000       /* drop a silent connection           */
 #define SVR_YIELD_AFTER_MS  1000       /* ...sooner if another client waits  */
 #define SVR_POLL_SLICE_US   200000     /* how often to check the stop flag   */
+#define PAIR_CODE_LEN       8          /* characters in the pairing code     */
 
 static mbedtls_ssl_config       s_ssl_conf;
 static mbedtls_x509_crt         s_cert;
@@ -155,6 +172,164 @@ static volatile bool             s_stop_flag     = false;
 static char                      s_local_ip[32]  = {0};
 static int                       s_port          = 0;
 static volatile unsigned int     s_fix_count     = 0;
+static char                      s_code[PAIR_CODE_LEN + 1] = {0};
+
+/* =========================================================================
+ * This device's key, certificate and pairing code
+ *
+ * Each console makes its own P-256 key and self-signed certificate the first
+ * time the server starts, and keeps them on the SD card, so no two consoles share
+ * a key. The pairing code goes in the QR link; requests without it are turned
+ * away, so another device on the same Wi-Fi can't feed in positions.
+ * ========================================================================= */
+
+#define IDENTITY_KEY_PATH  "sdmc:/3ds_google_maps/phone_link_key.der"
+#define IDENTITY_CERT_PATH "sdmc:/3ds_google_maps/phone_link_cert.der"
+#define IDENTITY_CODE_PATH "sdmc:/3ds_google_maps/phone_link_code.txt"
+#define IDENTITY_MAX_DER   1024
+
+static const char PAIR_CODE_CHARS[] = "abcdefghjkmnpqrstuvwxyz23456789";
+
+static int read_small_file(const char *path, unsigned char *buf, int max)
+{
+    FILE *f = fopen(path, "rb");
+    if (!f) return -1;
+    int n = (int)fread(buf, 1, (size_t)max, f);
+    bool more = fgetc(f) != EOF;
+    fclose(f);
+    return (n <= 0 || more) ? -1 : n;
+}
+
+static void write_small_file(const char *path, const unsigned char *buf, int len)
+{
+    FILE *f = fopen(path, "wb");
+    if (!f) {
+        log_write("[GPS-SVR] can't save %s\n", path);
+        return;
+    }
+    if (fwrite(buf, 1, (size_t)len, f) != (size_t)len)
+        log_write("[GPS-SVR] short write to %s\n", path);
+    fclose(f);
+}
+
+static bool code_is_valid(const char *code)
+{
+    if (strlen(code) != PAIR_CODE_LEN) return false;
+    for (int i = 0; i < PAIR_CODE_LEN; i++)
+        if (!strchr(PAIR_CODE_CHARS, code[i])) return false;
+    return true;
+}
+
+static bool load_code(void)
+{
+    unsigned char buf[PAIR_CODE_LEN + 4];
+    int n = read_small_file(IDENTITY_CODE_PATH, buf, (int)sizeof(buf) - 1);
+    if (n < PAIR_CODE_LEN) return false;
+    memcpy(s_code, buf, PAIR_CODE_LEN);
+    s_code[PAIR_CODE_LEN] = '\0';
+    return code_is_valid(s_code);
+}
+
+static bool make_code(void)
+{
+    unsigned char rnd[PAIR_CODE_LEN];
+    if (mbedtls_ctr_drbg_random(&s_ctr_drbg, rnd, sizeof(rnd)) != 0) return false;
+    const int nchars = (int)sizeof(PAIR_CODE_CHARS) - 1;
+    for (int i = 0; i < PAIR_CODE_LEN; i++)
+        s_code[i] = PAIR_CODE_CHARS[rnd[i] % nchars];
+    s_code[PAIR_CODE_LEN] = '\0';
+    write_small_file(IDENTITY_CODE_PATH, (const unsigned char *)s_code, PAIR_CODE_LEN);
+    return true;
+}
+
+/* The saved key and certificate, if both are there and belong together. */
+static bool load_identity(void)
+{
+    unsigned char buf[IDENTITY_MAX_DER];
+    int n = read_small_file(IDENTITY_KEY_PATH, buf, (int)sizeof(buf));
+    if (n <= 0 || mbedtls_pk_parse_key(&s_pkey, buf, (size_t)n, NULL, 0) != 0)
+        return false;
+    n = read_small_file(IDENTITY_CERT_PATH, buf, (int)sizeof(buf));
+    if (n <= 0 || mbedtls_x509_crt_parse_der(&s_cert, buf, (size_t)n) != 0)
+        return false;
+    return mbedtls_pk_check_pair(&s_cert.pk, &s_pkey) == 0;
+}
+
+static bool make_identity(void)
+{
+    int ret = mbedtls_pk_setup(&s_pkey, mbedtls_pk_info_from_type(MBEDTLS_PK_ECKEY));
+    if (ret == 0)
+        ret = mbedtls_ecp_gen_key(MBEDTLS_ECP_DP_SECP256R1, mbedtls_pk_ec(s_pkey),
+                                  mbedtls_ctr_drbg_random, &s_ctr_drbg);
+    if (ret != 0) {
+        log_write("[GPS-SVR] key generation failed: -0x%04X\n", (unsigned)-ret);
+        return false;
+    }
+
+    mbedtls_x509write_cert crt;
+    mbedtls_mpi serial;
+    mbedtls_x509write_crt_init(&crt);
+    mbedtls_mpi_init(&serial);
+
+    unsigned char buf[IDENTITY_MAX_DER];
+    int len = -1;
+    const char *name = "CN=" DEVICE_NAME " Navi phone link,O=" DEVICE_NAME " Navi";
+    ret = mbedtls_mpi_fill_random(&serial, 16, mbedtls_ctr_drbg_random, &s_ctr_drbg);
+    if (ret == 0) ret = mbedtls_mpi_set_bit(&serial, 127, 0); /* keep it positive */
+    if (ret == 0) {
+        mbedtls_x509write_crt_set_version(&crt, MBEDTLS_X509_CRT_VERSION_3);
+        mbedtls_x509write_crt_set_md_alg(&crt, MBEDTLS_MD_SHA256);
+        mbedtls_x509write_crt_set_subject_key(&crt, &s_pkey);
+        mbedtls_x509write_crt_set_issuer_key(&crt, &s_pkey);
+        ret = mbedtls_x509write_crt_set_subject_name(&crt, name);
+    }
+    if (ret == 0) ret = mbedtls_x509write_crt_set_issuer_name(&crt, name);
+    if (ret == 0) ret = mbedtls_x509write_crt_set_serial(&crt, &serial);
+    if (ret == 0) ret = mbedtls_x509write_crt_set_validity(&crt, "20260101000000", "20491231235959");
+    if (ret == 0) ret = mbedtls_x509write_crt_set_basic_constraints(&crt, 0, -1);
+    if (ret == 0) {
+        len = mbedtls_x509write_crt_der(&crt, buf, sizeof(buf),
+                                        mbedtls_ctr_drbg_random, &s_ctr_drbg);
+        if (len <= 0) ret = len ? len : -1;
+    }
+    mbedtls_x509write_crt_free(&crt);
+    mbedtls_mpi_free(&serial);
+
+    /* The writer fills the buffer from the end. */
+    if (ret == 0)
+        ret = mbedtls_x509_crt_parse_der(&s_cert, buf + sizeof(buf) - len, (size_t)len);
+    if (ret != 0) {
+        log_write("[GPS-SVR] certificate failed: -0x%04X\n", (unsigned)-ret);
+        return false;
+    }
+    write_small_file(IDENTITY_CERT_PATH, buf + sizeof(buf) - len, len);
+
+    len = mbedtls_pk_write_key_der(&s_pkey, buf, sizeof(buf));
+    if (len > 0) write_small_file(IDENTITY_KEY_PATH, buf + sizeof(buf) - len, len);
+    mbedtls_platform_zeroize(buf, sizeof(buf));
+    log_write("[GPS-SVR] made a new key and certificate for this console\n");
+    return true;
+}
+
+/* True when the request line's target carries ?k=<this console's code>. */
+static bool has_pair_code(const char *hdr)
+{
+    const char *target = strchr(hdr, ' ');
+    if (!target) return false;
+    target++;
+    const char *end = strchr(target, ' ');
+    if (!end) return false;
+    for (const char *p = target; p + 2 < end; p++) {
+        if ((*p == '?' || *p == '&') && p[1] == 'k' && p[2] == '=') {
+            const char *v = p + 3;
+            size_t vlen = 0;
+            while (v + vlen < end && v[vlen] != '&') vlen++;
+            return vlen == PAIR_CODE_LEN && s_code[0] &&
+                   memcmp(v, s_code, PAIR_CODE_LEN) == 0;
+        }
+    }
+    return false;
+}
 
 /* =========================================================================
  * BSD socket send/recv callbacks for mbedTLS
@@ -284,6 +459,11 @@ static bool read_exact(mbedtls_ssl_context *ssl, char *buf, int len)
     "Content-Length: 0\r\n" \
     "Connection: close\r\n" \
     "\r\n"
+#define RESP_FORBIDDEN \
+    "HTTP/1.1 403 Forbidden\r\n" \
+    "Content-Length: 0\r\n" \
+    "Connection: close\r\n" \
+    "\r\n"
 #define RESP_NOT_FOUND \
     "HTTP/1.1 404 Not Found\r\n" \
     "Content-Length: 0\r\n" \
@@ -306,15 +486,23 @@ static bool handle_client(mbedtls_ssl_context *ssl)
 
     /* --- Identify request ------------------------------------------------ */
     bool want_page = strncmp(hdr, "GET / ",    6) == 0 ||
+                     strncmp(hdr, "GET /?",    6) == 0 ||
                      strncmp(hdr, "GET /gps ", 9) == 0;
     bool want_loc  = strncmp(hdr, "POST /location", 14) == 0;
     bool page_hide = strncmp(hdr, "POST /page/hidden", 17) == 0;
     bool page_show = strncmp(hdr, "POST /page/visible", 18) == 0;
     bool is_opt    = strncmp(hdr, "OPTIONS ",  8) == 0;
+    bool paired    = has_pair_code(hdr);
+
+    /* Positions and page reports only count with this console's pairing code. */
+    if ((want_loc || page_hide || page_show) && !paired) {
+        SEND_CONST(ssl, RESP_FORBIDDEN);
+        return false;
+    }
 
     /* --- Serve GPS capture page ----------------------------------------- */
     if (want_page) {
-        gps_note_page(GPS_PAGE_OPENED);
+        if (paired) gps_note_page(GPS_PAGE_OPENED);
 
         int  page_len = (int)strlen(GPS_PAGE);
         char resp[256];
@@ -509,26 +697,19 @@ bool gps_server_start(int port)
     }
     log_write("[GPS-SVR] DRBG seeded OK\n");
 
-    /* Parse embedded DER certificate */
-    ret_tls = mbedtls_x509_crt_parse_der(&s_cert,
-                                          gps_server_cert_der,
-                                          gps_server_cert_der_len);
-    if (ret_tls != 0) {
-        log_write("[GPS-SVR] cert parse FAILED: -0x%04X\n", -ret_tls);
+    /* This console's own key and certificate: the saved ones, or new ones. */
+    if (!load_identity()) {
+        mbedtls_x509_crt_free(&s_cert);
+        mbedtls_pk_free(&s_pkey);
+        mbedtls_x509_crt_init(&s_cert);
+        mbedtls_pk_init(&s_pkey);
+        if (!make_identity()) goto fail_ssl;
+    }
+    if (!load_code() && !make_code()) {
+        log_write("[GPS-SVR] no pairing code\n");
         goto fail_ssl;
     }
-    log_write("[GPS-SVR] cert parsed OK (len=%zu)\n", gps_server_cert_der_len);
-
-    /* Parse embedded PKCS#1 DER private key */
-    ret_tls = mbedtls_pk_parse_key(&s_pkey,
-                                    gps_server_key_der,
-                                    gps_server_key_der_len,
-                                    NULL, 0);
-    if (ret_tls != 0) {
-        log_write("[GPS-SVR] pk_parse_key FAILED: -0x%04X\n", -ret_tls);
-        goto fail_ssl;
-    }
-    log_write("[GPS-SVR] private key parsed OK\n");
+    log_write("[GPS-SVR] key, certificate and pairing code ready\n");
 
     /* Configure as TLS server */
     ret_tls = mbedtls_ssl_config_defaults(&s_ssl_conf,
@@ -675,7 +856,7 @@ void gps_server_get_url(char *buf, size_t len)
         buf[0] = '\0';
         return;
     }
-    snprintf(buf, len, "https://%s:%d", s_local_ip, s_port);
+    snprintf(buf, len, "https://%s:%d/?k=%s", s_local_ip, s_port, s_code);
 }
 
 unsigned int gps_server_get_fix_count(void)
